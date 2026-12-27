@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <deque>
 #include <fstream>
 #include <future>
 #include <numeric>
@@ -40,6 +42,8 @@ static void print_usage(const char* prog) {
         "  --bkz-tours <int>    BKZ tours (default: 6)\n"
         "  --h-thresh <float>   Stop early when H >= threshold (default: 150.0)\n"
         "  --heldout            Evaluate unbiased H-test excluding the 80 lattice photons\n"
+        "  --prefetch <int>     Parallel CPU lattice prep threads ahead of GPU (default: 4)\n"
+        "  --out-json <path>    Write JSON summary record for this target run\n"
         "  --mjd-min <float>    Minimum MJD time window (default: 0)\n"
         "  --mjd-max <float>    Maximum MJD time window (default: 1e9)\n"
         "  --verbose            Print pump-up progress per level\n",
@@ -49,6 +53,7 @@ static void print_usage(const char* prog) {
 int main(int argc, char** argv) {
     std::string input_path;
     std::string subset_file;
+    std::string out_json;
     uint64_t seed_start = 3434;
     int trials    = 1;
     int pool_size = 120;
@@ -58,6 +63,7 @@ int main(int argc, char** argv) {
     int l_stop    = 1;
     int bkz_beta  = 24;
     int bkz_tours = 6;
+    int prefetch  = 4;
     float h_thresh = 150.0f;
     float min_f    = 0.000176f;
     double sigma_f    = 300.0;
@@ -76,6 +82,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--input")       input_path  = need("--input");
         else if (a == "--subset-file") subset_file = need("--subset-file");
+        else if (a == "--out-json") out_json  = need("--out-json");
         else if (a == "--seed")   seed_start  = std::strtoull(need("--seed"), nullptr, 10);
         else if (a == "--trials") trials      = std::atoi(need("--trials"));
         else if (a == "--pool-size") pool_size = std::atoi(need("--pool-size"));
@@ -89,6 +96,7 @@ int main(int argc, char** argv) {
         else if (a == "--l-stop")  l_stop     = std::atoi(need("--l-stop"));
         else if (a == "--bkz")     bkz_beta   = std::atoi(need("--bkz"));
         else if (a == "--bkz-tours") bkz_tours = std::atoi(need("--bkz-tours"));
+        else if (a == "--prefetch") prefetch  = std::max(1, std::atoi(need("--prefetch")));
         else if (a == "--h-thresh") h_thresh  = std::strtof(need("--h-thresh"), nullptr);
         else if (a == "--mjd-min") mjd_min    = std::strtod(need("--mjd-min"), nullptr);
         else if (a == "--mjd-max") mjd_max    = std::strtod(need("--mjd-max"), nullptr);
@@ -166,7 +174,8 @@ int main(int argc, char** argv) {
         return pool;
     };
 
-    // Async prefetch next trial's CPU QR+LLL+BKZ on a background thread overlapped behind GPU sieving!
+    // Async multi-thread ring buffer prefetching CPU QR+LLL+BKZ ahead of GPU sieving
+    // so faster GPUs (L4/A100) stay 100% saturated with zero CPU prep stalls.
     auto launch_prep = [&](int t) {
         return std::async(std::launch::async, [&, t]() {
             PreparedLattice lat;
@@ -175,13 +184,30 @@ int main(int argc, char** argv) {
         });
     };
 
-    std::future<PreparedLattice> next_lat;
-    if (trials > 0) next_lat = launch_prep(0);
+    auto wall_now = []() {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return ts.tv_sec + ts.tv_nsec * 1e-9;
+    };
+    double run_t0 = wall_now();
+
+    std::deque<std::future<PreparedLattice>> prep_q;
+    int next_sched = 0;
+    int init_fill = std::min(trials, prefetch);
+    for (int i = 0; i < init_fill; ++i) prep_q.push_back(launch_prep(next_sched++));
+
+    int trials_run = 0;
+    double sum_sieve_ms = 0.0;
+    bool locked_on = false;
+    uint64_t best_seed = seed_start;
+    double best_p[5] = {0, 0, 0, 0, 0};
+    float best_norm = 0.0f;
 
     for (int t = 0; t < trials; ++t) {
         uint64_t seed = seed_start + static_cast<uint64_t>(t);
-        PreparedLattice lat = next_lat.get();
-        if (t + 1 < trials) next_lat = launch_prep(t + 1); // overlaps CPU prep behind GPU!
+        PreparedLattice lat = prep_q.front().get();
+        prep_q.pop_front();
+        if (next_sched < trials) prep_q.push_back(launch_prep(next_sched++));
 
         if (lat.u_overflow) {
             std::printf("[trial %3d | seed=%llu] SKIP: U int64 overflow\n", t + 1, (unsigned long long)seed);
@@ -206,6 +232,8 @@ int main(int argc, char** argv) {
             ws, lat.R_f32, lat.U_i64, lat.UF_f64, lat.gh_radii,
             data.n_hstat, h_norm_use, l_start, l_stop,
             seed, min_f, verbose, res);
+        ++trials_run;
+        sum_sieve_ms += res.sieve_ms;
 
         double tot_s = (res.sieve_ms + res.htest_ms + (t == 0 ? (lat.prep_qr_ms + lat.prep_lll_ms + lat.prep_bkz_ms) : 0.0)) * 1e-3;
         std::printf(
@@ -220,8 +248,14 @@ int main(int argc, char** argv) {
             res.min_norm, res.max_norm, res.best_H, res.best_p[1]);
         std::fflush(stdout);
 
-        if (res.best_H > global_best_H) global_best_H = res.best_H;
+        if (res.best_H > global_best_H) {
+            global_best_H = res.best_H;
+            best_seed = seed;
+            best_norm = res.best_norm;
+            for (int k = 0; k < 5; ++k) best_p[k] = res.best_p[k];
+        }
         if (res.best_H >= h_thresh) {
+            locked_on = true;
             double f0 = res.best_p[1];
             double f1 = res.best_p[2];
             double ra_hr = data.alpha0_hr + res.best_p[3] / f0;
@@ -235,6 +269,37 @@ int main(int argc, char** argv) {
             std::printf("  RA   = %.10f hr   | DEC = %.10f deg\n", ra_hr, dec_d);
             std::printf("***************************************************************************\n");
             break;
+        }
+    }
+
+    // Drain any in-flight background prep futures cleanly before exit
+    while (!prep_q.empty()) {
+        prep_q.front().wait();
+        prep_q.pop_front();
+    }
+
+    double run_wall_s = wall_now() - run_t0;
+    if (!out_json.empty()) {
+        double f0 = best_p[1];
+        double ra_hr = (std::fabs(f0) > 1e-12) ? (data.alpha0_hr + best_p[3] / f0) : data.alpha0_hr;
+        double dec_d = (std::fabs(f0) > 1e-12) ? (data.delta0_deg + best_p[4] / f0) : data.delta0_deg;
+        std::ofstream jf(out_json);
+        if (jf) {
+            char buf[2048];
+            std::snprintf(
+                buf, sizeof(buf),
+                "{\"input\":\"%s\",\"gpu\":\"%s\",\"trials_run\":%d,\"trials_max\":%d,"
+                "\"heldout\":%s,\"sigma_f\":%.1f,\"sigma_fdot\":%.3e,\"sigma_pos\":%.4f,"
+                "\"locked_on\":%s,\"best_H\":%.4f,\"best_seed\":%llu,\"best_norm\":%.5f,"
+                "\"phi0\":%.12f,\"F0\":%.13f,\"F1\":%.6e,\"RA_hr\":%.10f,\"DEC_deg\":%.10f,"
+                "\"epoch_mjd\":%.6f,\"wall_s\":%.2f,\"avg_sieve_ms\":%.1f}\n",
+                input_path.c_str(), prop.name, trials_run, trials,
+                heldout ? "true" : "false", sigma_f, sigma_fdot, sigma_pos,
+                locked_on ? "true" : "false", global_best_H, (unsigned long long)best_seed, best_norm,
+                best_p[0], f0, best_p[2], ra_hr, dec_d,
+                data.epoch_mjd, run_wall_s,
+                sum_sieve_ms / std::max(1, trials_run));
+            jf << buf;
         }
     }
 
