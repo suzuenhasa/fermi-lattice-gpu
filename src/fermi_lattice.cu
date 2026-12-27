@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <numeric>
 #include <random>
 #include <string>
@@ -122,22 +123,34 @@ int main(int argc, char** argv) {
     SearchPriors priors;
     float global_best_H = 0.0f;
 
+    auto make_subset = [&](int t) {
+        uint64_t seed = seed_start + static_cast<uint64_t>(t);
+        if (!fixed_subset.empty() && t == 0) return fixed_subset;
+        std::mt19937_64 rng(seed);
+        std::vector<int> pool = data.pool_120;
+        std::shuffle(pool.begin(), pool.end(), rng);
+        pool.resize(kDim);
+        std::sort(pool.begin(), pool.end());
+        return pool;
+    };
+
+    // Async prefetch next trial's CPU QR+LLL+BKZ on a background thread overlapped behind GPU sieving!
+    auto launch_prep = [&](int t) {
+        return std::async(std::launch::async, [&, t]() {
+            PreparedLattice lat;
+            prepare_lattice_f128(data, make_subset(t), priors, lat, bkz_beta, bkz_tours);
+            return lat;
+        });
+    };
+
+    std::future<PreparedLattice> next_lat;
+    if (trials > 0) next_lat = launch_prep(0);
+
     for (int t = 0; t < trials; ++t) {
         uint64_t seed = seed_start + static_cast<uint64_t>(t);
-        std::vector<int> subset;
-        if (!fixed_subset.empty() && t == 0) {
-            subset = fixed_subset;
-        } else {
-            std::mt19937_64 rng(seed);
-            std::vector<int> pool = data.pool_120;
-            std::shuffle(pool.begin(), pool.end(), rng);
-            pool.resize(kDim);
-            std::sort(pool.begin(), pool.end());
-            subset = std::move(pool);
-        }
+        PreparedLattice lat = next_lat.get();
+        if (t + 1 < trials) next_lat = launch_prep(t + 1); // overlaps CPU prep behind GPU!
 
-        PreparedLattice lat;
-        prepare_lattice_f128(data, subset, priors, lat, bkz_beta, bkz_tours);
         if (lat.u_overflow) {
             std::printf("[trial %3d | seed=%llu] SKIP: U int64 overflow\n", t + 1, (unsigned long long)seed);
             continue;
@@ -149,14 +162,14 @@ int main(int argc, char** argv) {
             data.n_hstat, h_norm, l_start, l_stop,
             seed, 0.000176f, verbose, res);
 
-        double tot_s = (lat.prep_qr_ms + lat.prep_lll_ms + lat.prep_bkz_ms + res.sieve_ms + res.htest_ms) * 1e-3;
+        double tot_s = (res.sieve_ms + res.htest_ms + (t == 0 ? (lat.prep_qr_ms + lat.prep_lll_ms + lat.prep_bkz_ms) : 0.0)) * 1e-3;
         std::printf(
-            "[trial %3d/%d | seed=%llu] prep=%.2fs (QR=%.0fms LLL=%.0fms BKZ=%.0fms) | "
-            "GPU_sieve=%.2fs (%d rds) | GPU_H=%.1fms (%d phys) | TOTAL=%.2fs | "
+            "[trial %3d/%d | seed=%llu] prep=%.2fs (%s) | "
+            "GPU_sieve=%.2fs (%d rds) | GPU_H=%.1fms (%d phys) | eff_wall=%.2fs | "
             "norm=[%.3f..%.3f] | best H=%.2f (F0=%.9f Hz)\n",
             t + 1, trials, (unsigned long long)seed,
             (lat.prep_qr_ms + lat.prep_lll_ms + lat.prep_bkz_ms) * 1e-3,
-            lat.prep_qr_ms, lat.prep_lll_ms, lat.prep_bkz_ms,
+            (t == 0 ? "cold" : "overlapped"),
             res.sieve_ms * 1e-3, res.total_rounds,
             res.htest_ms, res.n_phys_cands, tot_s,
             res.min_norm, res.max_norm, res.best_H, res.best_p[1]);

@@ -5,8 +5,8 @@ Pure-CUDA Tensor-Core implementation of lattice-based blind gamma-ray pulsar sea
 ## Method
 
 - **Exact `__float128` QR & 2-Stage LLL/BKZ Basis Preparation (`src/lattice_prep.cpp`):** Builds the `(n + 5) x 5` spin-down/astrometry design block `W = [S, eta]` for an `n = 80` photon subset, extracts the exact Cholesky lattice generator `L` and parameter map `fit_matrix` via `__float128` Householder QR without squaring the condition number, then applies 2-stage LLL (`delta = 0.75 -> 0.99`) and Schnorr-Euchner `BKZ-24` tracking exact unimodular `U` (`k = x * U`) and `UF = U * fit_matrix` (`p = x * UF`).
-- **Turing Tensor-Core `BGJ1` + Fused `3-Sieve` Pump-Up (`src/gpu_sieve.cuh`):** Runs progressively on GPU from projected sublattice `l = 42` down to `l = 1` (`dim = 79`), automatically eliminating ~`10x` duplicate `k + c * 1` shifts caused by the constant-phase vector (`||b_0|| = 0.10`), followed by a single Babai lift `l = 1 -> 0`. Uses `cublasGemmEx` (`CUDA_R_16F x CUDA_R_16F -> CUDA_R_32F`) for spherical-cap bucketing and a fused SMEM-tiled `FP32` kernel evaluating both 2-reductions (`u_a - u_b`) and center-anchored 3-reductions (`u_a + u_b - c`) from the same inner products, with race-free staged lock-free hash deduplication (`FP64_OPS = 0` in SASS).
-- **Pure-CUDA `df64` Weighted `H`-Statistic (`src/gpu_htest.cuh`, `src/df64.cuh`):** Filters monotonic rotation-count vectors (`k = x * U`), recovers `[phi0, F0, F1, F0*dRA, F0*dDEC]` in `FP32 Hi-Lo` (`df64`, ~48-bit mantissa), and evaluates the 5-harmonic weighted `H`-statistic across the top `1,000` photons (`~5–7 ms` for `65k` candidates, `FP64_OPS = 0` in SASS).
+- **Dual-Tensor-Core `BGJ1` + Fused `3-Sieve` Pump-Up (`src/gpu_sieve.cuh`):** Runs progressively on GPU from projected sublattice `l = 42` down to `l = 1` (`dim = 79`), automatically eliminating ~`10x` duplicate `k + c * 1` shifts caused by the constant-phase vector (`||b_0|| = 0.10`), followed by a single Babai lift `l = 1 -> 0`. Uses `cublasGemmEx` (`CUDA_R_16F x CUDA_R_16F -> CUDA_R_16F`, `FP32` accumulation) with vectorized `half2` spherical-cap bucketing, an in-SMEM Turing `WMMA` (`16x16x16`) Tensor-Core kernel evaluating both 2-reductions (`u_a - u_b`) and center-anchored 3-reductions (`u_a + u_b - c`) at 2x occupancy (zero SMEM bank conflicts, stride `88`), incremental `yunit` normalization, race-free staged hash deduplication, and background-overlapped CPU basis prep (`FP64_OPS = 0` in SASS).
+- **Pure-CUDA `df64` Weighted `H`-Statistic (`src/gpu_htest.cuh`, `src/df64.cuh`):** Filters monotonic rotation-count vectors (`k = x * U`), recovers `[phi0, F0, F1, F0*dRA, F0*dDEC]` in `FP32 Hi-Lo` (`df64`, ~48-bit mantissa), and evaluates the 5-harmonic weighted `H`-statistic across the top `1,000` photons (`~5.5 ms` for `65k` candidates, `FP64_OPS = 0` in SASS).
 
 ## Validation (`PSR J1622-7204`, *PRL* Nov 2026)
 
@@ -19,7 +19,8 @@ Reproduced on NVIDIA GeForce RTX 2070 (`sm_75`, CUDA 11.8) using the Supplementa
 | Position (`RA`, `DEC`) | `16.3712656120h`, `-72.0736895020 deg` | `16.3712656120h`, `-72.0736895018 deg` |
 | 5-harmonic `H`-statistic | `231.39` | `231.63` |
 | Sieve database size | `318,199` (`l = 0`) | `65,536` (`l = 1 -> 0`) |
-| Wall time per 80-photon trial | `90 - 300 s` | `6.40 s` (`0.56 s` prep, `5.84 s` GPU sieve, `5.4 ms` GPU `H`-test) |
+| Sustained time per 80-photon trial | `90 - 300 s` | `~1.15 - 1.23 s` (`1.22 s` GPU sieve, `5.7 ms` GPU `H`-test, `0.55 s` prep overlapped) |
+| Full 300-trial search (`95%` odds @ `p=1%`) | `7.5 - 25 CPU hr` | `~5.8 - 6.2 min` |
 
 ## Build & Run
 
