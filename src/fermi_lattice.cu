@@ -26,13 +26,22 @@ static void print_usage(const char* prog) {
         "Usage: %s --input <bary.bin> [options]\n"
         "  --subset-file <txt>  Exact 80 photon indices (e.g. data/seed3434_subset.txt)\n"
         "  --seed <int>         Starting RNG seed (default: 3434)\n"
-        "  --trials <int>       Number of 80-of-120 trials (default: 1)\n"
+        "  --trials <int>       Number of 80-of-pool trials (default: 1)\n"
+        "  --pool-size <int>    Top-weighted photon pool to sample 80 from (default: 120)\n"
+        "  --hstat-n <int>      Top-weighted photons for H-test (default: 1000)\n"
+        "  --sigma-f <float>    Frequency prior sigma_f in Hz (default: 300.0)\n"
+        "  --sigma-fdot <float> Spindown prior sigma_fdot in Hz/s (default: 1e-14)\n"
+        "  --sigma-pos <float>  Sky-position prior in degrees (default: 0.05)\n"
+        "  --min-f <float>      Minimum physical frequency in Hz (default: 0.000176)\n"
         "  --db-size <int>      Max GPU sieve database size (default: 65536)\n"
         "  --l-start <int>      Starting pump-up index l (default: 42 -> dim=38)\n"
         "  --l-stop <int>       Stop sieve index l (default: 1 -> dim=79, auto-dedupes b0=0.1)\n"
         "  --bkz <int>          BKZ block size (default: 24, 0=LLL only)\n"
         "  --bkz-tours <int>    BKZ tours (default: 6)\n"
         "  --h-thresh <float>   Stop early when H >= threshold (default: 150.0)\n"
+        "  --heldout            Evaluate unbiased H-test excluding the 80 lattice photons\n"
+        "  --mjd-min <float>    Minimum MJD time window (default: 0)\n"
+        "  --mjd-max <float>    Maximum MJD time window (default: 1e9)\n"
         "  --verbose            Print pump-up progress per level\n",
         prog);
 }
@@ -42,12 +51,21 @@ int main(int argc, char** argv) {
     std::string subset_file;
     uint64_t seed_start = 3434;
     int trials    = 1;
+    int pool_size = 120;
+    int hstat_n   = 1000;
     int db_size   = 65536;
     int l_start   = 42;
     int l_stop    = 1;
     int bkz_beta  = 24;
     int bkz_tours = 6;
     float h_thresh = 150.0f;
+    float min_f    = 0.000176f;
+    double sigma_f    = 300.0;
+    double sigma_fdot = 1e-14;
+    double sigma_pos  = 0.05;
+    double mjd_min    = 0.0;
+    double mjd_max    = 1e9;
+    bool heldout   = false;
     bool verbose   = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -60,12 +78,21 @@ int main(int argc, char** argv) {
         else if (a == "--subset-file") subset_file = need("--subset-file");
         else if (a == "--seed")   seed_start  = std::strtoull(need("--seed"), nullptr, 10);
         else if (a == "--trials") trials      = std::atoi(need("--trials"));
+        else if (a == "--pool-size") pool_size = std::atoi(need("--pool-size"));
+        else if (a == "--hstat-n") hstat_n    = std::atoi(need("--hstat-n"));
+        else if (a == "--sigma-f") sigma_f    = std::strtod(need("--sigma-f"), nullptr);
+        else if (a == "--sigma-fdot") sigma_fdot = std::strtod(need("--sigma-fdot"), nullptr);
+        else if (a == "--sigma-pos") sigma_pos = std::strtod(need("--sigma-pos"), nullptr);
+        else if (a == "--min-f")  min_f       = std::strtof(need("--min-f"), nullptr);
         else if (a == "--db-size") db_size    = std::atoi(need("--db-size"));
         else if (a == "--l-start") l_start    = std::atoi(need("--l-start"));
         else if (a == "--l-stop")  l_stop     = std::atoi(need("--l-stop"));
         else if (a == "--bkz")     bkz_beta   = std::atoi(need("--bkz"));
         else if (a == "--bkz-tours") bkz_tours = std::atoi(need("--bkz-tours"));
         else if (a == "--h-thresh") h_thresh  = std::strtof(need("--h-thresh"), nullptr);
+        else if (a == "--mjd-min") mjd_min    = std::strtod(need("--mjd-min"), nullptr);
+        else if (a == "--mjd-max") mjd_max    = std::strtod(need("--mjd-max"), nullptr);
+        else if (a == "--heldout") heldout    = true;
         else if (a == "--verbose") verbose    = true;
         else { print_usage(argv[0]); return 1; }
     }
@@ -78,12 +105,13 @@ int main(int argc, char** argv) {
     std::printf("  GPU: %s (%d SMs, %.0f MB VRAM, sm_%d%d) | FP64_OPS = 0\n",
                 prop.name, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0 * 1024.0),
                 prop.major, prop.minor);
-    std::printf("  Method: arXiv:2611.26425 (PRL Nov 2026) | DB=%d | l=%d->%d | BKZ-%d\n",
-                db_size, l_start, l_stop, bkz_beta);
+    std::printf("  Method: arXiv:2611.26425 | DB=%d | l=%d->%d | BKZ-%d | sf=%.1fHz sfd=%.1e pos=%.3fd%s\n",
+                db_size, l_start, l_stop, bkz_beta, sigma_f, sigma_fdot, sigma_pos,
+                heldout ? " | HELDOUT-H" : "");
     std::printf("===========================================================================\n");
 
     FermiBaryData data;
-    if (!load_fermi_bary_bin(input_path, data, 1000, 120)) return 1;
+    if (!load_fermi_bary_bin(input_path, data, hstat_n, pool_size, mjd_min, mjd_max)) return 1;
     std::printf("[data] Loaded %d photons (top %d for H-test, pool=%zu) | RA0=%.6fh DEC0=%.6fd Epoch=%.6f\n",
                 data.n_total, data.n_hstat, data.pool_120.size(),
                 data.alpha0_hr, data.delta0_deg, data.epoch_mjd);
@@ -121,6 +149,10 @@ int main(int argc, char** argv) {
     }
 
     SearchPriors priors;
+    priors.sigma_f    = sigma_f;
+    priors.sigma_fdot = sigma_fdot;
+    priors.sigma_f_da = (sigma_pos / 15.0) * sigma_f;
+    priors.sigma_f_dd = sigma_pos * sigma_f;
     float global_best_H = 0.0f;
 
     auto make_subset = [&](int t) {
@@ -156,11 +188,24 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        float h_norm_use = h_norm;
+        if (heldout) {
+            std::vector<float> w_ho = h_w_f;
+            double sw2_ho = sum_w2;
+            for (int idx : lat.subset_idx) {
+                double wi = data.h_weights[idx];
+                sw2_ho -= wi * wi;
+                w_ho[idx] = 0.0f;
+            }
+            h_norm_use = static_cast<float>(2.0 / std::max(1e-6, sw2_ho));
+            cudaMemcpy(ws.d_w_hstat, w_ho.data(), w_ho.size() * sizeof(float), cudaMemcpyHostToDevice);
+        }
+
         SieveRunSummary res;
         run_gpu_pump_sieve_and_htest(
             ws, lat.R_f32, lat.U_i64, lat.UF_f64, lat.gh_radii,
-            data.n_hstat, h_norm, l_start, l_stop,
-            seed, 0.000176f, verbose, res);
+            data.n_hstat, h_norm_use, l_start, l_stop,
+            seed, min_f, verbose, res);
 
         double tot_s = (res.sieve_ms + res.htest_ms + (t == 0 ? (lat.prep_qr_ms + lat.prep_lll_ms + lat.prep_bkz_ms) : 0.0)) * 1e-3;
         std::printf(

@@ -52,7 +52,8 @@ struct PreparedLattice {
 };
 
 bool load_fermi_bary_bin(const std::string& path, FermiBaryData& d,
-                         int hstat_n = 1000, int pool_n = 120);
+                         int hstat_n = 1000, int pool_n = 120,
+                         double mjd_min = 0.0, double mjd_max = 1e9);
 
 bool prepare_lattice_f128(const FermiBaryData& d, const std::vector<int>& subset_idx,
                           const SearchPriors& pr, PreparedLattice& out,

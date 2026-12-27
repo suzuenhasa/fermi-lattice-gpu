@@ -14,7 +14,8 @@
 namespace fermilattice {
 
 bool load_fermi_bary_bin(const std::string& path, FermiBaryData& d,
-                         int hstat_n, int pool_n) {
+                         int hstat_n, int pool_n,
+                         double mjd_min, double mjd_max) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         std::fprintf(stderr, "[prep] Cannot open %s\n", path.c_str());
@@ -34,9 +35,16 @@ bool load_fermi_bary_bin(const std::string& path, FermiBaryData& d,
     f.read(reinterpret_cast<char*>(d.S_all.data()), d.S_all.size() * sizeof(double));
     if (!f) return false;
 
-    int hn = std::min(hstat_n, d.n_total);
-    std::vector<int> ord(d.n_total);
-    for (int i = 0; i < d.n_total; ++i) ord[i] = i;
+    std::vector<int> ord;
+    ord.reserve(d.n_total);
+    for (int i = 0; i < d.n_total; ++i) {
+        if (d.mjds[i] >= mjd_min && d.mjds[i] <= mjd_max) ord.push_back(i);
+    }
+    int hn = std::min(hstat_n, static_cast<int>(ord.size()));
+    if (hn < kDim + 20) {
+        std::fprintf(stderr, "[prep] Too few photons (%d) in MJD [%.1f, %.1f]\n", hn, mjd_min, mjd_max);
+        return false;
+    }
     std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
         return d.weights[a] > d.weights[b];
     });
