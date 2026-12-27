@@ -1,0 +1,9 @@
+build/
+.venv/
+fermi-lattice-gpu
+data/*.bin
+data/*.fits
+data/*.fit
+data/*.pkl
+*.o
+__pycache__/
