@@ -128,13 +128,18 @@ def compute_bayesian_weights(e_mev, ra, dec, psf_q, ra0, dec0, fl_row, fl_data, 
     res = minimize(neg_ll, [-2.5, 2.35], method="Nelder-Mead", options={"maxiter": 3000})
     log_c, g_bg = float(res.x[0]), float(res.x[1])
 
-    # Calibrate scalar log_c against nonparametric excess counts inside r <= 0.5 deg (E >= 300 MeV)
-    # so w_i sums match true excess source photons without heavy-tail bias
+    # Calibrate scalar log_c against nonparametric excess counts inside r <= 0.5 deg (E >= 300 MeV),
+    # floored by FL16Y Flux1000 * Fermi 18-yr exposure so Galactic-bulge latitude gradients in the
+    # outer annulus never underestimate bright low-latitude sources.
     core_m = clean_bg & (e_c >= 300.0) & (r_c <= 0.5)
     ann_300 = clean_bg & (e_c >= 300.0) & (r_c >= 1.2) & (r_c <= r_max)
     ann_area = np.pi * (r_max * r_max - 1.2 * 1.2) * float(np.sum(clean_bg & ann_all) / max(1, np.sum(ann_all)))
     bg_core = float(np.sum(ann_300)) * (np.pi * 0.5 * 0.5 / max(0.1, ann_area))
-    n_excess_core = max(20.0, float(np.sum(core_m)) - bg_core)
+    n_excess_emp = float(np.sum(core_m)) - bg_core
+    flux1000 = float(fl_row["Flux1000"]) if np.isfinite(float(fl_row["Flux1000"])) else 0.0
+    # 18-yr Fermi-LAT average exposure ~ 1.05e12 cm^2 s; core r<=0.5 deg E>=300 MeV holds ~0.9 * Flux1000 * exposure
+    n_excess_cat = 0.85 * flux1000 * 1.05e12
+    n_excess_core = max(20.0, n_excess_emp, min(0.80 * float(np.sum(core_m)), n_excess_cat))
 
     r_base = np.exp(g_bg * le_c) * s_c * psf_c * area_eff
     # Solve sum_{core_m} (a * r_base / (1 + a * r_base)) = n_excess_core via bisection
