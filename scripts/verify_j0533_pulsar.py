@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 verify_j0533_pulsar.py — Independent full-precision timing refinement, astrophysical verification,
-and 4K diagnostic plate generator for PSR J0533+5947 (FL16Y J0533.7+5945 / 4FGL J0533.6+5945).
+and 4K diagnostic plate generator for 4FGL J0533.6+5945 (likely FAST PSR J0534+5945).
 
 Reads results/J0533+5945_bary.bin and results/prime51_results.jsonl directly (pure NumPy + SciPy +
 Matplotlib; no PINT or FT1/FT2 files required) and writes:
@@ -9,12 +9,13 @@ Matplotlib; no PINT or FT1/FT2 files required) and writes:
   - results/J0533_5945_verification_4k.png
 """
 import argparse
+import hashlib
 import json
 import math
 import os
 import struct
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import minimize, brentq
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -94,18 +95,26 @@ def main():
     survey_rows = [json.loads(l) for l in open(args.survey) if l.strip()]
     lock = next(r for r in survey_rows if r.get("tag") == "J0533+5945")
 
-    ord_w = np.argsort(-w)
+    if n <= 1000 or lock.get("hstat_n", 1000) != 1000:
+        raise ValueError("This diagnostic requires a 1,000-photon search and lower ranks")
+    if abs(epoch_mjd - lock["epoch_mjd"]) > 5.1e-7:
+        raise ValueError("Binary and survey have different reference epochs. Re-epoch the model first.")
+    with open(args.bin, "rb") as f:
+        binary_sha256 = hashlib.sha256(f.read()).hexdigest()
+    ord_w = np.argsort(-w, kind="stable")
+    if w[ord_w[999]] == w[ord_w[1000]]:
+        raise ValueError("Tied weights at split. Supply the original search membership.")
     top500 = ord_w[:500]
     top1k = ord_w[:1000]
     bot1k = ord_w[1000:]
 
     F0_0, F1_0, ra_0, dec_0 = lock["F0"], lock["F1"], lock["RA_hr"], lock["DEC_deg"]
     ph0 = phase_model(S, ra0_hr, dec0_deg, F0_0, F1_0, ra_0, dec_0)
-    raw_h_all, raw_m_all, _ = h_test(ph0, w)
-    raw_h_top1k, _, _ = h_test(ph0[top1k], w[top1k])
-    raw_h_unseen, _, _ = h_test(ph0[bot1k], w[bot1k])
+    raw_h_all, raw_m_all, _ = h_test(ph0, w, M=5)
+    raw_h_top1k, _, _ = h_test(ph0[top1k], w[top1k], M=5)
+    raw_h_unseen, _, _ = h_test(ph0[bot1k], w[bot1k], M=5)
 
-    # 1. 4D maximum-H refinement on all 2000 photons
+    # 1. 4D maximum-H refinement on all available photons
     scales = np.array([1e-9, 1e-16, 1e-4, 1e-3])
 
     def neg_H(u, idx=None):
@@ -134,7 +143,7 @@ def main():
     H_unw1k, _, _ = h_test(ph_best[top1k], np.ones(len(top1k)), M=20)
     H_unw2k, _, _ = h_test(ph_best, np.ones(n), M=20)
 
-    # 2. Strict zero-leakage holdout: fit ONLY on top 1000, score on unseen #1001..#2000
+    # 2. Fit only on the top 1,000 and score the remaining ranks
     rt1 = minimize(lambda u: neg_H(u, top1k), np.zeros(4), method="Nelder-Mead",
                    options={"xatol": 1e-6, "fatol": 1e-5, "maxiter": 5000})
     ph_t1 = phase_model(S, ra0_hr, dec0_deg,
@@ -143,7 +152,9 @@ def main():
     H_unseen_strict, M_us, _ = h_test(ph_t1[bot1k], w[bot1k], M=20)
     H_unseen_strict_unw, _, _ = h_test(ph_t1[bot1k], np.ones(len(bot1k)), M=20)
 
-    # 3. 5D (+F2) red-noise / glitch test
+    if not (r4.success and rt1.success):
+        raise RuntimeError(f"Check fit convergence: full={r4.message}, top={rt1.message}")
+    # 3. Exploratory 5D (+F2) fit on all photons
     def neg_H_5d(u):
         return -h_test(phase_model(S, ra0_hr, dec0_deg,
                                    F0_best + u[0] * 1e-9, F1_best + u[1] * 1e-16,
@@ -153,23 +164,34 @@ def main():
     H_5d = float(-r5.fun)
     F2_5d = float(r5.x[4] * 1e-24)
 
-    # 4. Profile-width uncertainties (conservative Delta-H = 4)
-    unc = {}
-    for key, idx_p, step in [("F0_hz", 0, 1e-11), ("F1_hz_s", 1, 1e-18), ("ra_hr", 2, 1e-6), ("dec_deg", 3, 1e-5)]:
-        s_val = step
-        for _ in range(45):
-            u = np.zeros(4)
-            u[idx_p] = s_val / scales[idx_p]
-            if H_best - (-neg_H(u_opt + u)) >= 4.0:
-                break
-            s_val *= 1.30
-        unc[key] = float(s_val)
+    # 4. Signed fixed-axis offsets. A change in H has no assumed sigma mapping.
+    # Reduce the reference phase once. Apply small phase increments before
+    # evaluating harmonics to avoid cancellation across billions of turns.
+    x0 = np.remainder(ph_best, 1.0)
+    axis = (S[1] + (ra_best-ra0_hr)*S[3] + (dec_best-dec0_deg)*S[4],
+            S[2], F0_best*S[3]/(54000.0*math.cos(math.radians(dec_best))),
+            F0_best*S[4]/3600.0)
+    target = h_test(x0, w, M=20)[0] - 4.0
+
+    def crossing(column, step):
+        def residual(u):
+            return h_test(x0 + (u*step)*column, w, M=20)[0] - target
+        for j in range(1, 1001):
+            if residual(j) <= 0:
+                return step * brentq(residual, j-1, j, xtol=1e-9)
+        raise RuntimeError("No delta-H crossing found in scan")
+
+    widths = {}
+    for name, v, size in zip(("F0_Hz", "F1_Hz_s", "east_arcsec", "north_arcsec"),
+                             axis, (1e-12, 1e-20, 0.02, 0.02)):
+        widths[name] = [crossing(v, -size), crossing(v, size)]
 
     # 5. 4-quarter & half-mission split-epoch coherence
     qs = np.linspace(mjd.min(), mjd.max(), 5)
+    qid = np.searchsorted(qs[1:-1], mjd, side="right")
     quarters = []
     for qi in range(4):
-        sel = (mjd >= qs[qi]) & (mjd <= qs[qi + 1])
+        sel = qid == qi
         hq, mq, _ = h_test(ph_best[sel], w[sel], M=20)
         ang = 2.0 * np.pi * ph_best[sel]
         phi_pk = (math.atan2(float(np.dot(w[sel], np.sin(ang))), float(np.dot(w[sel], np.cos(ang)))) / (2 * math.pi)) % 1.0
@@ -212,11 +234,12 @@ def main():
     Edot = 4.0 * math.pi ** 2 * 1e45 * F0_best * abs(F1_best)
 
     par_lines = [
-        "PSRJ           J0533+5947",
-        f"RAJ            {fmt_hms(ra_best)}   1  {unc['ra_hr']*3600.0:.4f}",
-        f"DECJ           {fmt_dms(dec_best)}  1  {unc['dec_deg']*3600.0:.3f}",
-        f"F0             {F0_best:.13f}  1  {unc['F0_hz']:.3e}",
-        f"F1             {F1_best:+.10e}    1  {unc['F1_hz_s']:.3e}",
+        "PSRJ           J0534+5945",
+        "C Likely radio association. No absolute radio phase alignment assumed.",
+        f"RAJ            {fmt_hms(ra_best)}",
+        f"DECJ           {fmt_dms(dec_best)}",
+        f"F0             {F0_best:.17g}",
+        f"F1             {F1_best:.17g}",
         f"PEPOCH         {epoch_mjd:.8f}",
         f"POSEPOCH       {epoch_mjd:.8f}",
         f"START          {float(mjd.min()):.6f}",
@@ -226,7 +249,24 @@ def main():
     ]
 
     fit_out = {
-        "candidate_name": "PSR J0533+5947",
+        "candidate_name": "4FGL J0533.6+5945",
+        "likely_radio_counterpart": "PSR J0534+5945",
+        "binary_sha256": binary_sha256,
+        "fixed_axis_delta_H4_offsets": widths,
+        "offset_definition": "Signed offsets at Hmax minus 4 with other parameters fixed. No confidence calibration.",
+        "top1000_only_fit": {
+            "epoch_mjd": epoch_mjd, "F0_hz": F0_0 + rt1.x[0]*scales[0],
+            "F1_hz_s": F1_0 + rt1.x[1]*scales[1], "RA_hr": ra_0 + rt1.x[2]*scales[2],
+            "DEC_deg": dec_0 + rt1.x[3]*scales[3], "score_harmonic_limit": 20,
+            "lower_rank_count": int(len(bot1k)), "lower_rank_best_m": int(M_us),
+            "training_binary_rows_zero_based": top1k.tolist(),
+        },
+        "exploratory_full_fit_with_F2": {
+            "converged": bool(r5.success), "epoch_mjd": epoch_mjd,
+            "F0_hz": F0_best + r5.x[0]*1e-9, "F1_hz_s": F1_best + r5.x[1]*1e-16,
+            "RA_hr": ra_best + r5.x[2]*1e-4, "DEC_deg": dec_best + r5.x[3]*1e-3,
+            "F2_hz_s2": F2_5d, "H20": H_5d,
+        },
         "catalog_source": "FL16Y J0533.7+5945 (4FGL J0533.6+5945)",
         "data_file": args.bin,
         "n_photons": int(n),
@@ -235,29 +275,29 @@ def main():
         "span_yr": round(float((mjd.max() - mjd.min()) / 365.25), 3),
         "catalog_position": {"ra_hr": ra0_hr, "ra_deg": ra0_deg, "dec_deg": dec0_deg, "r95_arcmin": lock.get("r95_arcmin", 2.34)},
         "search_lockon": {
+            "raw_score_harmonic_limit": 5, "search_log_epoch_mjd": lock["epoch_mjd"],
             "trials_run": lock["trials_run"], "best_seed": lock["best_seed"],
-            "search_H_heldout": lock["best_H"], "raw_H_all2000": round(raw_h_all, 2),
-            "raw_H_top1000": round(raw_h_top1k, 2), "raw_H_unseen_1001_2000": round(raw_h_unseen, 2),
+            "search_H_heldout": lock["best_H"], f"raw_H_all{n}": round(raw_h_all, 2),
+            "raw_H_top1000": round(raw_h_top1k, 2), f"raw_H_unseen_1001_{n}": round(raw_h_unseen, 2),
             "F0": F0_0, "F1": F1_0, "RA_hr": ra_0, "DEC_deg": dec_0,
         },
         "refined_4d_ephemeris": {
             "epoch_mjd": epoch_mjd,
-            "F0_hz": F0_best, "F0_unc_hz": unc["F0_hz"],
-            "F1_hz_s": F1_best, "F1_unc_hz_s": unc["F1_hz_s"],
+            "F0_hz": F0_best,
+            "F1_hz_s": F1_best,
             "RA_hr": ra_best, "RA_deg": ra_deg, "RA_hms": fmt_hms(ra_best),
-            "RA_unc_arcsec_cosd": round(unc["ra_hr"] * 15.0 * 3600.0 * cosd, 3),
             "DEC_deg": dec_best, "DEC_dms": fmt_dms(dec_best),
-            "DEC_unc_arcsec": round(unc["dec_deg"] * 3600.0, 3),
             "offset_from_fl16y_arcmin": round(sep_cat_arcmin, 3),
             "P0_ms": P0_s * 1000.0, "Pdot_s_s": Pdot,
             "tau_c_Myr": round(tau_myr, 3), "B_surf_G": float(f"{Bs_G:.3e}"), "Edot_erg_s": float(f"{Edot:.3e}"),
         },
         "verification": {
-            "H_all2000_weighted": round(H_best, 2), "M_best": int(M_best), "Z2_1": round(Z1_best, 2),
-            "H_top1000_weighted": round(H_top1k, 2), "H_unseen_1001_2000_allfit": round(H_bot1k, 2),
-            "H_unseen_1001_2000_strict_top1k_fit": round(H_unseen_strict, 2),
-            "H_unseen_1001_2000_strict_unweighted": round(H_unseen_strict_unw, 2),
-            "H_unweighted_500_1000_2000": [round(H_unw500, 2), round(H_unw1k, 2), round(H_unw2k, 2)],
+            "sky_map_center_H5_top1000": h_test(ph_best[top1k], w[top1k], M=5)[0],
+            f"H_all{n}_weighted": round(H_best, 2), "M_best": int(M_best), "Z2_1": round(Z1_best, 2),
+            "H_top1000_weighted": round(H_top1k, 2), f"H_unseen_1001_{n}_allfit": round(H_bot1k, 2),
+            f"H_unseen_1001_{n}_strict_top1k_fit": round(H_unseen_strict, 2),
+            f"H_unseen_1001_{n}_strict_unweighted": round(H_unseen_strict_unw, 2),
+            f"H_unweighted_500_1000_{n}": [round(H_unw500, 2), round(H_unw1k, 2), round(H_unw2k, 2)],
             "H_5d_with_F2": round(H_5d, 2), "F2_hz_s2": float(f"{F2_5d:.4e}"),
             "quarters": quarters, "halves": halves,
             "harmonics": harmonics, "roemer_offsets": roemer_offsets,
@@ -268,8 +308,8 @@ def main():
     with open(args.out_json, "w") as f:
         json.dump(fit_out, f, indent=2)
     print(f"[saved] {args.out_json}")
-    print(f"  PSR J0533+5947 | F0={F0_best:.13f} Hz | F1={F1_best:+.6e} Hz/s | RA={fmt_hms(ra_best)} DEC={fmt_dms(dec_best)}")
-    print(f"  H(2000)={H_best:.2f} (M={M_best}) | Unweighted H(2000)={H_unw2k:.2f} | Strict unseen #1001..#2000 H={H_unseen_strict:.2f}")
+    print(f"  4FGL J0533.6+5945 | F0={F0_best:.13f} Hz | F1={F1_best:+.6e} Hz/s | RA={fmt_hms(ra_best)} DEC={fmt_dms(dec_best)}")
+    print(f"  H({n})={H_best:.2f} (M={M_best}) | Unweighted H({n})={H_unw2k:.2f} | Lower ranks 1001–{n} H={H_unseen_strict:.2f}")
 
     # ========================================================================
     # 4K 4-Panel Verification & Discovery Plate
@@ -288,14 +328,14 @@ def main():
     gs = gridspec.GridSpec(2, 2, hspace=0.33, wspace=0.22, left=0.06, right=0.965, top=0.885, bottom=0.075)
 
     fig.suptitle(
-        "Blind Pure-CUDA Lattice Discovery: PSR J0533+5947 (FL16Y J0533.7+5945 / 4FGL J0533.6+5945)",
+        "Blind gamma-ray pulsations from 4FGL J0533.6+5945 (likely FAST PSR J0534+5945)",
         fontsize=15.8, fontweight="bold", color="#F8FAFC", y=0.966
     )
     fig.text(
         0.5, 0.927,
         f"P0 = {P0_s*1000:.6f} ms (F0 = {F0_best:.10f} Hz)  |  F1 = {F1_best:+.3e} Hz/s  |  "
         f"RA = {fmt_hms(ra_best)}, DEC = {fmt_dms(dec_best)}  |  "
-        f"H(2000) = {H_best:.1f}  |  τc = {tau_myr:.2f} Myr, Edot = {Edot:.1e} erg/s",
+        f"H({n}) = {H_best:.1f}  |  τc = {tau_myr:.2f} Myr, Edot = {Edot:.1e} erg/s",
         ha="center", fontsize=9.8, color="#94A3B8"
     )
 
@@ -310,7 +350,7 @@ def main():
     axA_top.step(edges[:-1], hist_w, where="post", color="#38BDF8", lw=1.8)
     axA_top.fill_between(edges[:-1], hist_w, step="post", color="#38BDF8", alpha=0.28)
     axA_top.set_ylabel("Weighted\nCounts", fontsize=8.5)
-    axA_top.set_title(f"A. 18.4-Year Phase-Coherent Pulse Profile & Waterfall (H(2000) = {H_best:.1f}, Unweighted = {H_unw2k:.1f})",
+    axA_top.set_title(f"A. 18.4-Year Phase-Coherent Pulse Profile & Waterfall (H({n}) = {H_best:.1f}, Unweighted = {H_unw2k:.1f})",
                       fontsize=10.5, fontweight="bold", pad=6)
     axA_top.grid(True, alpha=0.22, linestyle="--")
     plt.setp(axA_top.get_xticklabels(), visible=False)
@@ -328,7 +368,7 @@ def main():
     cbar = fig.colorbar(sca, ax=[axA_top, axA_bot], fraction=0.032, pad=0.015)
     cbar.set_label("Photon Weight w", fontsize=8.0)
 
-    # Panel B: 2D Sky-Position Roemer-Delay Localization Map (rules out spacecraft/clock artifacts!)
+    # Panel B: 2D Sky-Position Roemer-Delay Localization Map
     axB = fig.add_subplot(gs[0, 1])
     g_ra = np.linspace(-1.2, 1.2, 61)
     g_dec = np.linspace(-1.2, 1.2, 61)
@@ -356,7 +396,7 @@ def main():
     imB = axB.imshow(Hmap, origin="lower", extent=[g_ra[0], g_ra[-1], g_dec[0], g_dec[-1]],
                      cmap="inferno", aspect="equal", vmin=0, vmax=max(300.0, Hmap.max()))
     axB.scatter([0.0], [0.0], s=140, facecolors="none", edgecolors="#22C55E", lw=2.0,
-                label=f"Timing Position (±0.4\" × ±0.5\", H={H_best:.0f})")
+                label=f"Timing position (top 1,000, H5 = {Hmap[len(g_dec)//2, len(g_ra)//2]:.2f})")
     cbarB = fig.colorbar(imB, ax=axB, fraction=0.042, pad=0.02)
     cbarB.set_label("Top-1000 H-statistic (M <= 5)", fontsize=8.2)
     axB.set_xlabel("ΔRA · cos(δ) from Timing Solution (arcmin)")
@@ -365,30 +405,30 @@ def main():
                   fontsize=10.3, fontweight="bold", pad=8)
     axB.legend(loc="upper right", fontsize=8.0, framealpha=0.90, facecolor="#0F172A", edgecolor="#334155")
 
-    # Panel C: 4-Quarter Split-Epoch Profiles + Strict Zero-Leakage Unseen Photons (#1001..#2000)
+    # Panel C: Quarterly profiles and lower-ranked photons
     axC = fig.add_subplot(gs[1, 0])
     q_cols = ["#38BDF8", "#22C55E", "#F59E0B", "#A78BFA"]
     pbins = np.linspace(0.0, 1.0, 25)
     pcent = 0.5 * (pbins[:-1] + pbins[1:])
     for qi in range(4):
-        sel = (mjd >= qs[qi]) & (mjd <= qs[qi + 1])
+        sel = qid == qi
         hvals, _ = np.histogram(ph_plot[sel], bins=pbins, weights=w[sel])
         hnorm = hvals / max(1e-6, hvals.mean())
         axC.step(np.concatenate([pcent, pcent + 1.0]), np.concatenate([hnorm, hnorm]),
                  where="mid", color=q_cols[qi], lw=1.8, alpha=0.92,
                  label=f"Q{qi+1} ({2008.6 + qi*4.6:.1f}–{2008.6 + (qi+1)*4.6:.1f}, N={sel.sum()}, H={quarters[qi]['H']:.1f})")
-    # Strict zero-leakage unseen photons #1001..#2000 (from fit on top-1000 only!)
+    # Fit on the upper ranks only. The figure shares one display phase shift.
     ph_t1_plot = (ph_t1 + phi_shift) % 1.0
     hu, _ = np.histogram(ph_t1_plot[bot1k], bins=pbins, weights=w[bot1k])
     hunorm = hu / max(1e-6, hu.mean())
     axC.step(np.concatenate([pcent, pcent + 1.0]), np.concatenate([hunorm, hunorm]),
              where="mid", color="#F43F5E", lw=2.3, ls="--",
-             label=f"UNSEEN #1001..#2000 (strict top-1k fit, H={H_unseen_strict:.1f})")
+             label=f"Ranks 1001–{n} (top-1k fit, H={H_unseen_strict:.1f})")
     axC.axhline(1.0, color="#64748B", ls=":", lw=1.0)
     axC.set_xlim(0.0, 2.0)
     axC.set_xlabel("Rotational Phase φ (2 full cycles shown)")
     axC.set_ylabel("Normalized Weighted Pulse Intensity")
-    axC.set_title("C. Split-Epoch Coherence (All 4 Quarters) & Zero-Leakage Held-Out Photons",
+    axC.set_title("C. Four time intervals and lower-ranked photons",
                   fontsize=10.5, fontweight="bold", pad=8)
     axC.grid(True, alpha=0.22, linestyle="--")
     axC.legend(loc="upper right", fontsize=7.6, framealpha=0.92, facecolor="#0F172A", edgecolor="#334155")
@@ -401,28 +441,42 @@ def main():
     bar_cols = ["#22C55E" if r["tag"] == "J0533+5945" else ("#38BDF8" if r["tag"] == "J1622-7204" else "#475569")
                 for r in rows_s]
     axD.bar(xs_d, hs_all, color=bar_cols, width=0.82, edgecolor="#0B0F17", lw=0.4)
-    axD.axhline(75.0, color="#F43F5E", ls="--", lw=1.4, label="Blind Lock-On Threshold (H = 75)")
-    axD.axhline(max(r["best_H"] for r in rows_s if not r.get("locked_on")), color="#94A3B8", ls=":", lw=1.1,
-                label=f"49-Target Noise Ceiling (max H = {max(r['best_H'] for r in rows_s if not r.get('locked_on')):.1f}, ~962M vectors)")
-    axD.annotate(f"PSR J0533+5947\nSearch H = {rows_s[0]['best_H']:.1f} (67 trials)\nRefined H(2000) = {H_best:.1f}",
-                 xy=(1, rows_s[0]["best_H"]), xytext=(7, rows_s[0]["best_H"] - 18),
-                 fontsize=8.3, fontweight="bold", color="#22C55E",
-                 arrowprops=dict(arrowstyle="->", color="#22C55E", lw=1.2),
-                 bbox=dict(boxstyle="round,pad=0.28", facecolor="#0B0F17", edgecolor="#22C55E", lw=1.0))
-    axD.annotate(f"PSR J1622-7204 (Blind Control)\nSearch H = {rows_s[1]['best_H']:.1f} (107 trials)",
-                 xy=(2, rows_s[1]["best_H"]), xytext=(9, rows_s[1]["best_H"] + 6),
-                 fontsize=8.2, fontweight="bold", color="#38BDF8",
-                 arrowprops=dict(arrowstyle="->", color="#38BDF8", lw=1.2),
-                 bbox=dict(boxstyle="round,pad=0.25", facecolor="#0B0F17", edgecolor="#38BDF8", lw=1.0))
+    thresholds = {r.get("h_thresh") for r in rows_s}
+    if len(thresholds) == 1:
+        threshold = thresholds.pop()
+        if threshold is None:
+            threshold, origin = 75.0, "reported in README"
+        else:
+            origin = "logged"
+        axD.axhline(threshold, color="#F43F5E", ls="--", lw=1.4,
+                    label=f"Threshold H = {threshold:g} ({origin})")
+    others = [r["best_H"] for r in rows_s if not r.get("locked_on")]
+    if others:
+        axD.axhline(max(others), color="#94A3B8", ls=":", lw=1.1,
+                    label=f"Maximum over {len(others)} non-triggering targets (H = {max(others):.1f})")
+    for rank, r in enumerate(rows_s, 1):
+        if r["tag"] not in ("J0533+5945", "J1622-7204"):
+            continue
+        focus = r["tag"] == "J0533+5945"
+        name = "4FGL J0533.6+5945" if focus else "PSR J1622-7204 (control)"
+        text = f"{name}\nSearch H = {r['best_H']:.1f} (trial {r['trials_run']})"
+        if focus:
+            text += f"\nRefined H({n}) = {H_best:.1f}"
+        col = bar_cols[rank-1]
+        axD.annotate(text, xy=(rank, r["best_H"]), xytext=(7 if focus else 9, r["best_H"] + (-18 if focus else 6)),
+                     fontsize=8.3, fontweight="bold", color=col,
+                     arrowprops=dict(arrowstyle="->", color=col, lw=1.2),
+                     bbox=dict(boxstyle="round,pad=0.28", facecolor="#0B0F17", edgecolor=col, lw=1.0))
     axD.set_xlim(0, len(rows_s) + 1)
     axD.set_ylim(0, max(hs_all) * 1.15)
-    axD.set_xlabel("Prime High-Latitude FL16Y Target Rank (51 Targets, 14,874 Lattice Trials on Colab L4)")
-    axD.set_ylabel("Best Blind Search Held-Out H-Statistic")
-    axD.set_title("D. 51-Target Blind Fermi-LAT Survey Results (2 Clean Lock-Ons, 0 False Positives)",
+    axD.set_xlabel(f"FL16Y target rank ({len(rows_s)} targets, {sum(r['trials_run'] for r in rows_s):,} trials)")
+    axD.set_ylabel("Best search H (subset excluded)")
+    axD.set_title(f"D. Blind Fermi-LAT survey ({len(rows_s)-len(others)} triggers in {len(rows_s)} targets)",
                   fontsize=10.3, fontweight="bold", pad=8)
     axD.grid(True, axis="y", alpha=0.22, linestyle="--")
     axD.legend(loc="upper right", fontsize=8.0, framealpha=0.92, facecolor="#0F172A", edgecolor="#334155")
 
+    os.makedirs(os.path.dirname(os.path.abspath(args.out_png)), exist_ok=True)
     plt.savefig(args.out_png, dpi=200)
     plt.close(fig)
     print(f"[saved] {args.out_png}")

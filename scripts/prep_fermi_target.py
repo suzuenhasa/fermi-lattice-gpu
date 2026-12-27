@@ -214,6 +214,7 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
     print(f"[ft1] Reading {len(ft1_paths)} photon files...", flush=True)
 
     chunks = []
+    gti_chunks = []
     template_hdr = None
     primary_hdr = None
     for p in ft1_paths:
@@ -222,6 +223,11 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
             if template_hdr is None:
                 template_hdr = hdul["EVENTS"].header.copy()
                 primary_hdr = hdul[0].header.copy()
+            if "GTI" in hdul:
+                gd = hdul["GTI"].data
+                if len(gd) > 0:
+                    gti_chunks.append((np.asarray(gd["START"], dtype=np.float64),
+                                       np.asarray(gd["STOP"], dtype=np.float64)))
             ec = extract_bitmask_u32(ev["EVENT_CLASS"])
             zen = np.asarray(ev["ZENITH_ANGLE"], dtype=np.float64)
             en = np.asarray(ev["ENERGY"], dtype=np.float64)
@@ -239,15 +245,21 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
     run_all = np.concatenate([np.asarray(c["RUN_ID"], dtype=np.int64) for c in chunks]) if has_ids else None
     evid_all = np.concatenate([np.asarray(c["EVENT_ID"], dtype=np.int64) for c in chunks]) if has_ids else None
 
-    # Enforce NASA Fermi-LAT pulsar timing quality cut: (DATA_QUAL == 1) && (LAT_CONFIG == 1)
+    # Enforce NASA Fermi-LAT pulsar timing quality cut: FT1 GTI ∩ FT2 (DATA_QUAL == 1 && LAT_CONFIG == 1)
+    gti_ok = np.ones(len(t_all), dtype=bool)
+    if gti_chunks:
+        ft1_s0 = np.concatenate([g[0] for g in gti_chunks])
+        ft1_s1 = np.concatenate([g[1] for g in gti_chunks])
+        ord_g = np.argsort(ft1_s0)
+        gti_ok &= filter_ft2_timing_gti(t_all, ft1_s0[ord_g], ft1_s1[ord_g])
     if gti_bounds is not None:
-        gti_ok = filter_ft2_timing_gti(t_all, gti_bounds[0], gti_bounds[1])
-        n_bad_gti = int(np.sum(~gti_ok))
-        if n_bad_gti > 0:
-            print(f"[gti] Dropped {n_bad_gti:,} events failing (DATA_QUAL==1 && LAT_CONFIG==1)", flush=True)
-            e_all, ra_all, dec_all, t_all, et_all = e_all[gti_ok], ra_all[gti_ok], dec_all[gti_ok], t_all[gti_ok], et_all[gti_ok]
-            if has_ids:
-                run_all, evid_all = run_all[gti_ok], evid_all[gti_ok]
+        gti_ok &= filter_ft2_timing_gti(t_all, gti_bounds[0], gti_bounds[1])
+    n_bad_gti = int(np.sum(~gti_ok))
+    if n_bad_gti > 0:
+        print(f"[gti] Dropped {n_bad_gti:,} events failing FT1 GTI & FT2 (DATA_QUAL==1 && LAT_CONFIG==1)", flush=True)
+        e_all, ra_all, dec_all, t_all, et_all = e_all[gti_ok], ra_all[gti_ok], dec_all[gti_ok], t_all[gti_ok], et_all[gti_ok]
+        if has_ids:
+            run_all, evid_all = run_all[gti_ok], evid_all[gti_ok]
 
     # Deduplicate overlapping FT1 input files using (RUN_ID, EVENT_ID) (or exact tuple fallback)
     if has_ids:
