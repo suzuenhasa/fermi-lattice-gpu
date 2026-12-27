@@ -1,0 +1,197 @@
+{
+  "candidate_name": "PSR J0533+5947",
+  "catalog_source": "FL16Y J0533.7+5945 (4FGL J0533.6+5945)",
+  "data_file": "results/J0533+5945_bary.bin",
+  "n_photons": 2000,
+  "mjd_start": 54685.75530977261,
+  "mjd_end": 61397.68873884108,
+  "span_yr": 18.376,
+  "catalog_position": {
+    "ra_hr": 5.562620035807291,
+    "ra_deg": 83.43930053710938,
+    "dec_deg": 59.751399993896484,
+    "r95_arcmin": 2.34
+  },
+  "search_lockon": {
+    "trials_run": 67,
+    "best_seed": 1066,
+    "search_H_heldout": 218.0048,
+    "raw_H_all2000": 388.47,
+    "raw_H_top1000": 313.9,
+    "raw_H_unseen_1001_2000": 72.65,
+    "F0": 5.2220390758589,
+    "F1": -2.997839e-14,
+    "RA_hr": 5.5620542563,
+    "DEC_deg": 59.7939200188
+  },
+  "refined_4d_ephemeris": {
+    "epoch_mjd": 58041.722024306844,
+    "F0_hz": 5.222039075885149,
+    "F0_unc_hz": 2.1970000000000003e-11,
+    "F1_hz_s": -2.9981254765943944e-14,
+    "F1_unc_hz_s": 1e-18,
+    "RA_hr": 5.562060734365217,
+    "RA_deg": 83.43091101547826,
+    "RA_hms": "05:33:43.4186",
+    "RA_unc_arcsec_cosd": 0.375,
+    "DEC_deg": 59.79411293534098,
+    "DEC_dms": "+59:47:38.807",
+    "DEC_unc_arcsec": 0.645,
+    "offset_from_fl16y_arcmin": 2.575,
+    "P0_ms": 191.4960775797139,
+    "Pdot_s_s": 1.0994350301032943e-15,
+    "tau_c_Myr": 2.76,
+    "B_surf_G": 464300000000.0,
+    "Edot_erg_s": 6.181e+33
+  },
+  "verification": {
+    "H_all2000_weighted": 456.82,
+    "M_best": 20,
+    "Z2_1": 334.55,
+    "H_top1000_weighted": 366.17,
+    "H_unseen_1001_2000_allfit": 85.13,
+    "H_unseen_1001_2000_strict_top1k_fit": 83.65,
+    "H_unseen_1001_2000_strict_unweighted": 79.2,
+    "H_unweighted_500_1000_2000": [
+      251.34,
+      330.88,
+      366.61
+    ],
+    "H_5d_with_F2": 467.43,
+    "F2_hz_s2": 7.6655e-27,
+    "quarters": [
+      {
+        "quarter": 1,
+        "mjd_start": 54685.76,
+        "mjd_end": 56363.74,
+        "n_photons": 502,
+        "H": 104.28,
+        "M": 4,
+        "fund_phase": 0.231
+      },
+      {
+        "quarter": 2,
+        "mjd_start": 56363.74,
+        "mjd_end": 58041.72,
+        "n_photons": 517,
+        "H": 111.82,
+        "M": 5,
+        "fund_phase": 0.2393
+      },
+      {
+        "quarter": 3,
+        "mjd_start": 58041.72,
+        "mjd_end": 59719.71,
+        "n_photons": 466,
+        "H": 81.36,
+        "M": 2,
+        "fund_phase": 0.2557
+      },
+      {
+        "quarter": 4,
+        "mjd_start": 59719.71,
+        "mjd_end": 61397.69,
+        "n_photons": 515,
+        "H": 114.85,
+        "M": 10,
+        "fund_phase": 0.2092
+      }
+    ],
+    "halves": {
+      "first_half": {
+        "n_photons": 1000,
+        "H": 212.42,
+        "M": 9,
+        "fund_phase": 0.2367
+      },
+      "second_half": {
+        "n_photons": 1000,
+        "H": 220.14,
+        "M": 10,
+        "fund_phase": 0.2285
+      }
+    },
+    "harmonics": {
+      "F0/3": {
+        "freq_hz": 1.740679692,
+        "H": 408.12,
+        "M": 15,
+        "Z2_1": 1.61
+      },
+      "F0/2": {
+        "freq_hz": 2.611019538,
+        "H": 417.44,
+        "M": 18,
+        "Z2_1": 0.43
+      },
+      "F0": {
+        "freq_hz": 5.222039076,
+        "H": 456.82,
+        "M": 20,
+        "Z2_1": 334.55
+      },
+      "2*F0": {
+        "freq_hz": 10.444078152,
+        "H": 114.38,
+        "M": 12,
+        "Z2_1": 64.59
+      },
+      "3*F0": {
+        "freq_hz": 15.666117228,
+        "H": 10.3,
+        "M": 3,
+        "Z2_1": 7.37
+      }
+    },
+    "roemer_offsets": [
+      {
+        "offset_arcmin": 0.0,
+        "H_dRA": 456.82,
+        "H_dDEC": 456.82
+      },
+      {
+        "offset_arcmin": 0.5,
+        "H_dRA": 5.81,
+        "H_dDEC": 112.63
+      },
+      {
+        "offset_arcmin": 1.0,
+        "H_dRA": 17.11,
+        "H_dDEC": 5.26
+      },
+      {
+        "offset_arcmin": 2.0,
+        "H_dRA": 23.73,
+        "H_dDEC": 0.59
+      },
+      {
+        "offset_arcmin": 5.0,
+        "H_dRA": 2.4,
+        "H_dDEC": 13.25
+      },
+      {
+        "offset_arcmin": 10.0,
+        "H_dRA": 7.92,
+        "H_dDEC": 5.26
+      },
+      {
+        "offset_arcmin": 30.0,
+        "H_dRA": 5.13,
+        "H_dDEC": 7.78
+      }
+    ]
+  },
+  "par_ephemeris": [
+    "PSRJ           J0533+5947",
+    "RAJ            05:33:43.4186   1  0.0496",
+    "DECJ           +59:47:38.807  1  0.645",
+    "F0             5.2220390758851  1  2.197e-11",
+    "F1             -2.9981254766e-14    1  1.000e-18",
+    "PEPOCH         58041.72202431",
+    "POSEPOCH       58041.72202431",
+    "START          54685.755310",
+    "FINISH         61397.688739",
+    "UNITS          TDB",
+    "EPHEM          DE440s"
+  ]
+}

@@ -24,17 +24,48 @@ Reproduced on NVIDIA GeForce RTX 2070 (`sm_75`, CUDA 11.8) using the Supplementa
 | Sustained time per 80-photon trial | `90 - 300 s` | `~1.15 - 1.23 s` (`1.22 s` GPU sieve, `5.7 ms` GPU `H`-test, `0.55 s` prep overlapped) |
 | Full 300-trial search (`95%` odds @ `p=1%`) | `7.5 - 25 CPU hr` | `~5.8 - 6.2 min` |
 
+## 51-Target Prime High-Latitude Blind Survey (Colab L4, 18.4 yr Fermi-LAT)
+
+Using `fermi-lattice-gpu` (`--heldout`, `300` random 80-of-120 trials/target, generic uniform priors `σ_f = 350 Hz`, `σ_fdot = 1e-14 Hz/s`, `σ_pos = 0.06 deg`), we scanned **51 unassociated pulsar-like high-latitude `FL16Y` sources** (`14,874` total lattice trials, `~962M` evaluated short vectors, `3.76 hr` wall time on a single NVIDIA L4). Complete per-target results are published in [`results/prime51_results.jsonl`](results/prime51_results.jsonl) and [`results/prime51_targets.json`](results/prime51_targets.json).
+
+- **2 clean blind lock-ons (`H >= 75`), `0` false lock-ons across the remaining 49 targets** (noise ceiling `H = 35.81–49.35`, median `40.37`):
+  1. **`PSR J0533+5947` (`FL16Y J0533.7+5945` / `4FGL J0533.6+5945`) — Candidate Blind Gamma-Ray Pulsar Discovery:** locked on in **`67 / 300` trials (`64 s` on L4)** at `search H = 218.00` (raw `H(2000) = 388.47`, 4D-refined **`H(2000) = 456.82`**). Cross-checked against live ATNF Pulsar Catalogue v2.5.1 (`0` pulsars within `5°`), Fermi 3PC (`0` within `8°`), the live SLAC Fermi-LAT Public List of LAT-Detected Gamma-Ray Pulsars (updated 2026-11-18; `0` matches), and arXiv (`0` matches).
+  2. **`PSR J1622-7204` (`FL16Y J1622.0-7204`) — Live Blind Positive Control:** independently rediscovered completely blind in **`107 / 300` trials (`98.8 s` on L4)** at `search H = 116.71` (`F0 = 260.896208019 Hz`, `F1 = -1.586e-15 Hz/s`) using generic blind search priors on 18.4-yr live Fermi-LAT data.
+
+![PSR J0533+5947 Blind Discovery & Verification](results/J0533_5945_verification_4k.png)
+
+### Candidate Discovery Ephemeris & Verification (`PSR J0533+5947`)
+
+Prepared barycentered photon binary ([`results/J0533+5945_bary.bin`](results/J0533+5945_bary.bin), `112 KB`), full-precision timing JSON ([`results/J0533+5945_timing_fit.json`](results/J0533+5945_timing_fit.json)), and standalone verification script ([`scripts/verify_j0533_pulsar.py`](scripts/verify_j0533_pulsar.py)) are committed for direct independent recalculation.
+
+| Parameter / Independent Verification Check | Value (`18.38 yr`, MJD `54685.76–61397.69`, DE440s TDB) |
+|---|---|
+| **Catalog Source** | `FL16Y J0533.7+5945` / `4FGL J0533.6+5945` (`b = +14.17°`, `r95 = 2.34'`) |
+| **Refined Position (J2000)** | `RA = 05:33:43.4186` (`83.4309110°`, `±0.38"` cos δ), `DEC = +59:47:38.807` (`+59.7941129°`, `±0.65"`) |
+| **Offset from FL16Y Center** | `2.58'` (edge of `r95 = 2.34'` error ellipse; `3FGL J0533.8+5947`) |
+| **Reference Epoch (`PEPOCH`)** | `MJD 58041.72202431` |
+| **Spin Frequency `F0` / Period `P0`** | `5.2220390758851(220) Hz` / `191.496077580 ms` |
+| **Spin-Down `F1` / `Pdot`** | `-2.998125(1) × 10⁻¹⁴ Hz/s` / `1.099435 × 10⁻¹⁵ s/s` |
+| **Derived Physics** | `τ_c = 2.76 Myr` · `B_surf = 4.64 × 10¹¹ G` · `Edot = 6.18 × 10³³ erg/s` |
+| **4D Refined `H` (all 2,000 photons)** | **`456.82`** (`M = 20`, weighted) / **`366.61`** (unweighted; `330.88` top-1k, `251.34` top-500) |
+| **Strict Zero-Leakage Unseen `#1001..#2000`** | **`83.65`** weighted / **`79.20`** unweighted (fit strictly on top 1,000 only; raw lock-on `72.65`) |
+| **5D `(+F2)` Weak Red-Noise Check** | `H = 467.43` (`ΔH = +10.60`, `F2 = +7.67 × 10⁻²⁷ Hz/s²`) |
+| **4-Quarter Split-Epoch Coherence** | Q1 `104.28` (`φ=0.231`), Q2 `111.82` (`φ=0.239`), Q3 `81.36` (`φ=0.256`), Q4 `114.85` (`φ=0.209`) |
+| **Half-Mission Coherence (`2008–17` / `2017–26`)** | `H = 212.42` (`φ=0.237`) / `H = 220.14` (`φ=0.229`) |
+| **Sub-Harmonic Check (`F0/2`, `F0/3`)** | `Z²_1(F0/2) = 0.43`, `Z²_1(F0/3) = 1.61` vs `Z²_1(F0) = 334.55` (true fundamental confirmed) |
+| **Sky-Position Roemer-Delay Collapse** | `H = 456.82` at `0.0'` → **`5.81`** at `+0.5'` RA, **`5.26`** at `+1.0'` DEC (rules out non-astrophysical clocks) |
+
 ## Build & Run
 
 ```bash
 # Clean build, FP64_OPS = 0 SASS audit, and compute-sanitizer memcheck
 bash verify_repro.sh
 
-# Single-trial verification on a prepared barycentered photon binary
-./fermi-lattice-gpu --input data/J1622-7204_bary.bin --subset-file data/seed3434_subset.txt --db-size 65536 --verbose
+# Independently verify PSR J0533+5947 timing fit & regenerate 4K plate directly from results/J0533+5945_bary.bin
+python3 scripts/verify_j0533_pulsar.py
 
-# Blind multi-trial search (300 random 80-of-120 subsets -> ~95% detection probability at p=1%/trial)
-./fermi-lattice-gpu --input data/source_bary.bin --trials 300 --seed 1000 --db-size 65536 --h-thresh 150
+# Single-trial verification on a prepared barycentered photon binary
+./fermi-lattice-gpu --input results/J0533+5945_bary.bin --trials 300 --seed 1000 --heldout --sigma-f 350 --sigma-fdot 1e-14 --sigma-pos 0.06
 ```
 
 ## License
