@@ -202,6 +202,7 @@ int main(int argc, char** argv) {
     uint64_t best_seed = seed_start;
     double best_p[5] = {0, 0, 0, 0, 0};
     float best_norm = 0.0f;
+    std::vector<int> best_subset;
 
     for (int t = 0; t < trials; ++t) {
         uint64_t seed = seed_start + static_cast<uint64_t>(t);
@@ -252,6 +253,7 @@ int main(int argc, char** argv) {
             global_best_H = res.best_H;
             best_seed = seed;
             best_norm = res.best_norm;
+            best_subset = lat.subset_idx;
             for (int k = 0; k < 5; ++k) best_p[k] = res.best_p[k];
         }
         if (res.best_H >= h_thresh) {
@@ -289,17 +291,26 @@ int main(int argc, char** argv) {
             std::snprintf(
                 buf, sizeof(buf),
                 "{\"input\":\"%s\",\"gpu\":\"%s\",\"trials_run\":%d,\"trials_max\":%d,"
+                "\"h_thresh\":%.4f,\"hstat_n\":%d,\"pool_n\":%d,\"db_size\":%d,"
+                "\"mjd_min\":%.6f,\"mjd_max\":%.6f,"
                 "\"heldout\":%s,\"sigma_f\":%.1f,\"sigma_fdot\":%.3e,\"sigma_pos\":%.4f,"
                 "\"locked_on\":%s,\"best_H\":%.4f,\"best_seed\":%llu,\"best_norm\":%.5f,"
                 "\"phi0\":%.12f,\"F0\":%.13f,\"F1\":%.6e,\"RA_hr\":%.10f,\"DEC_deg\":%.10f,"
-                "\"epoch_mjd\":%.6f,\"wall_s\":%.2f,\"avg_sieve_ms\":%.1f}\n",
+                "\"epoch_mjd\":%.10f,\"wall_s\":%.2f,\"avg_sieve_ms\":%.1f,\"best_subset\":[",
                 input_path.c_str(), prop.name, trials_run, trials,
+                h_thresh, data.n_hstat, static_cast<int>(data.pool_120.size()), db_size,
+                mjd_min, mjd_max,
                 heldout ? "true" : "false", sigma_f, sigma_fdot, sigma_pos,
                 locked_on ? "true" : "false", global_best_H, (unsigned long long)best_seed, best_norm,
                 best_p[0], f0, best_p[2], ra_hr, dec_d,
                 data.epoch_mjd, run_wall_s,
                 sum_sieve_ms / std::max(1, trials_run));
             jf << buf;
+            for (size_t bi = 0; bi < best_subset.size(); ++bi) {
+                if (bi > 0) jf << ",";
+                jf << best_subset[bi];
+            }
+            jf << "]}\n";
         }
     }
 

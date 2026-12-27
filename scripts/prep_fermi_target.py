@@ -167,7 +167,29 @@ def compute_bayesian_weights(e_mev, ra, dec, psf_q, ra0, dec0, fl_row, fl_data, 
     return w_all
 
 
-def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photons, sigma_f_ref, zenith_max, sat_obs_ready):
+def load_ft2_good_intervals(ft2_path):
+    """Load FT2 intervals satisfying NASA's recommended pulsar timing cut:
+    (DATA_QUAL == 1) && (LAT_CONFIG == 1)."""
+    with fits.open(ft2_path, memmap=True) as hdul:
+        sc = hdul["SC_DATA"].data
+        s0 = np.asarray(sc["START"], dtype=np.float64)
+        s1 = np.asarray(sc["STOP"], dtype=np.float64)
+        dq = np.asarray(sc["DATA_QUAL"])
+        lc = np.asarray(sc["LAT_CONFIG"])
+        good = (dq == 1) & (lc == 1)
+    s0, s1 = s0[good], s1[good]
+    order = np.argsort(s0)
+    return s0[order], s1[order]
+
+
+def filter_ft2_timing_gti(times_met, gti_starts, gti_stops):
+    ip = np.searchsorted(gti_starts, times_met, side="right") - 1
+    valid = ip >= 0
+    ip_safe = np.clip(ip, 0, len(gti_starts) - 1)
+    return valid & (times_met >= gti_starts[ip_safe]) & (times_met <= gti_stops[ip_safe])
+
+
+def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photons, sigma_f_ref, zenith_max, gti_bounds):
     from pint.fermi_toas import get_Fermi_TOAs
     from pint.models.model_builder import ModelBuilder
 
@@ -213,6 +235,35 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
     dec_all = np.concatenate([np.asarray(c["DEC"], dtype=np.float64) for c in chunks])
     t_all = np.concatenate([np.asarray(c["TIME"], dtype=np.float64) for c in chunks])
     et_all = np.concatenate([extract_bitmask_u32(c["EVENT_TYPE"]) for c in chunks])
+    has_ids = all(("RUN_ID" in c.columns.names and "EVENT_ID" in c.columns.names) for c in chunks)
+    run_all = np.concatenate([np.asarray(c["RUN_ID"], dtype=np.int64) for c in chunks]) if has_ids else None
+    evid_all = np.concatenate([np.asarray(c["EVENT_ID"], dtype=np.int64) for c in chunks]) if has_ids else None
+
+    # Enforce NASA Fermi-LAT pulsar timing quality cut: (DATA_QUAL == 1) && (LAT_CONFIG == 1)
+    if gti_bounds is not None:
+        gti_ok = filter_ft2_timing_gti(t_all, gti_bounds[0], gti_bounds[1])
+        n_bad_gti = int(np.sum(~gti_ok))
+        if n_bad_gti > 0:
+            print(f"[gti] Dropped {n_bad_gti:,} events failing (DATA_QUAL==1 && LAT_CONFIG==1)", flush=True)
+            e_all, ra_all, dec_all, t_all, et_all = e_all[gti_ok], ra_all[gti_ok], dec_all[gti_ok], t_all[gti_ok], et_all[gti_ok]
+            if has_ids:
+                run_all, evid_all = run_all[gti_ok], evid_all[gti_ok]
+
+    # Deduplicate overlapping FT1 input files using (RUN_ID, EVENT_ID) (or exact tuple fallback)
+    if has_ids:
+        keys = np.empty(len(t_all), dtype=[("r", np.int64), ("e", np.int64)])
+        keys["r"], keys["e"] = run_all, evid_all
+        _, uniq_idx = np.unique(keys, return_index=True)
+    else:
+        keys = np.empty(len(t_all), dtype=[("t", np.float64), ("e", np.float64), ("ra", np.float64), ("dec", np.float64)])
+        keys["t"], keys["e"], keys["ra"], keys["dec"] = t_all, e_all, ra_all, dec_all
+        _, uniq_idx = np.unique(keys, return_index=True)
+    if len(uniq_idx) < len(t_all):
+        print(f"[dedup] Removed {len(t_all) - len(uniq_idx):,} duplicate FT1 events", flush=True)
+        uniq_idx = np.sort(uniq_idx)
+        e_all, ra_all, dec_all, t_all, et_all = e_all[uniq_idx], ra_all[uniq_idx], dec_all[uniq_idx], t_all[uniq_idx], et_all[uniq_idx]
+
+    n_tot = len(t_all)
     psf_q = np.zeros(n_tot, dtype=np.int32)
     for q in range(4):
         psf_q[(et_all & (1 << (2 + q))) != 0] = q
@@ -331,14 +382,16 @@ def main():
         fl_data = hdul[1].data.copy()
         fl_names = [str(x).strip() for x in fl_data["Source_Name"]]
 
-    print(f"[pint] Loading shared FT2 spacecraft orbit table ONCE ({os.path.basename(args.ft2)})...", flush=True)
+    print(f"[pint] Loading shared FT2 spacecraft orbit table & timing GTIs ONCE ({os.path.basename(args.ft2)})...", flush=True)
+    gti_bounds = load_ft2_good_intervals(args.ft2)
+    print(f"[gti] Loaded {len(gti_bounds[0]):,} FT2 intervals passing (DATA_QUAL==1 && LAT_CONFIG==1)", flush=True)
     warnings.filterwarnings("ignore")
     from pint.observatory.satellite_obs import SatelliteObs
     SatelliteObs(name="Fermi", ft2name=args.ft2)
     print(f"[pint] FT2 ready! Processing {len(jobs)} targets...", flush=True)
 
     for src_sub, glob_pat, out_p in jobs:
-        prepare_one_target(glob_pat, fl_data, fl_names, src_sub, out_p, args.n_photons, args.sigma_f_ref, args.zenith_max, True)
+        prepare_one_target(glob_pat, fl_data, fl_names, src_sub, out_p, args.n_photons, args.sigma_f_ref, args.zenith_max, gti_bounds)
 
 
 if __name__ == "__main__":
