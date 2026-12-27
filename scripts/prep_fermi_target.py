@@ -17,9 +17,6 @@ import tempfile
 import warnings
 
 import numpy as np
-from astropy.coordinates import Angle, SkyCoord
-from astropy.io import fits
-from scipy.optimize import minimize
 
 # Universal P8R3_SOURCE_V3 2-component King PSF parameters per PSF quartile (q=0..3)
 # (c0_1GeV_deg, c1_floor_deg, beta, gamma_core, f_core, s_tail_ratio, gamma_tail)
@@ -76,6 +73,8 @@ def extract_bitmask_u32(arr):
 
 
 def compute_bayesian_weights(e_mev, ra, dec, psf_q, ra0, dec0, fl_row, fl_data, r_max=2.5):
+    from scipy.optimize import minimize
+
     r_deg = ang_sep_deg(ra, dec, ra0, dec0)
     in_cone = (r_deg <= r_max) & (e_mev >= 100.0)
     e_c, r_c, q_c = e_mev[in_cone], r_deg[in_cone], psf_q[in_cone]
@@ -170,6 +169,8 @@ def compute_bayesian_weights(e_mev, ra, dec, psf_q, ra0, dec0, fl_row, fl_data, 
 def load_ft2_good_intervals(ft2_path):
     """Load FT2 intervals satisfying NASA's recommended pulsar timing cut:
     (DATA_QUAL == 1) && (LAT_CONFIG == 1)."""
+    from astropy.io import fits
+
     with fits.open(ft2_path, memmap=True) as hdul:
         sc = hdul["SC_DATA"].data
         s0 = np.asarray(sc["START"], dtype=np.float64)
@@ -177,19 +178,43 @@ def load_ft2_good_intervals(ft2_path):
         dq = np.asarray(sc["DATA_QUAL"])
         lc = np.asarray(sc["LAT_CONFIG"])
         good = (dq == 1) & (lc == 1)
-    s0, s1 = s0[good], s1[good]
+    return ordered_gti(s0[good], s1[good])
+
+
+def ordered_gti(starts, stops):
+    """Prepare interval union for binary search, including nested intervals."""
+    s0 = np.asarray(starts, dtype=np.float64)
+    s1 = np.asarray(stops, dtype=np.float64)
+    if (s0.ndim != 1 or s0.shape != s1.shape or not np.isfinite(s0).all()
+            or not np.isfinite(s1).all() or np.any(s1 < s0)):
+        raise ValueError("Invalid GTI START/STOP columns")
     order = np.argsort(s0)
-    return s0[order], s1[order]
+    # The latest start can belong to a shorter, fully nested interval.
+    return s0[order], np.maximum.accumulate(s1[order])
 
 
 def filter_ft2_timing_gti(times_met, gti_starts, gti_stops):
+    if len(gti_starts) == 0:
+        return np.zeros(np.shape(times_met), dtype=bool)
     ip = np.searchsorted(gti_starts, times_met, side="right") - 1
     valid = ip >= 0
     ip_safe = np.clip(ip, 0, len(gti_starts) - 1)
     return valid & (times_met >= gti_starts[ip_safe]) & (times_met <= gti_stops[ip_safe])
 
 
+def ft1_good_times(hdul, times, path):
+    """Each FT1 event must satisfy the GTIs of its own file."""
+    if "GTI" not in hdul:
+        raise ValueError(f"{path} has no GTI extension. Cannot verify FT1 times.")
+    gd = hdul["GTI"].data
+    if gd is None or len(gd) == 0:
+        return np.zeros(np.shape(times), dtype=bool)
+    return filter_ft2_timing_gti(times, *ordered_gti(gd["START"], gd["STOP"]))
+
+
 def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photons, sigma_f_ref, zenith_max, gti_bounds):
+    from astropy.coordinates import SkyCoord
+    from astropy.io import fits
     from pint.fermi_toas import get_Fermi_TOAs
     from pint.models.model_builder import ModelBuilder
 
@@ -214,7 +239,7 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
     print(f"[ft1] Reading {len(ft1_paths)} photon files...", flush=True)
 
     chunks = []
-    gti_chunks = []
+    rejected_ft1 = 0
     template_hdr = None
     primary_hdr = None
     for p in ft1_paths:
@@ -223,17 +248,19 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
             if template_hdr is None:
                 template_hdr = hdul["EVENTS"].header.copy()
                 primary_hdr = hdul[0].header.copy()
-            if "GTI" in hdul:
-                gd = hdul["GTI"].data
-                if len(gd) > 0:
-                    gti_chunks.append((np.asarray(gd["START"], dtype=np.float64),
-                                       np.asarray(gd["STOP"], dtype=np.float64)))
             ec = extract_bitmask_u32(ev["EVENT_CLASS"])
             zen = np.asarray(ev["ZENITH_ANGLE"], dtype=np.float64)
             en = np.asarray(ev["ENERGY"], dtype=np.float64)
             keep = ((ec & 128) != 0) & (en >= 100.0) & (zen <= zenith_max) & ((en >= 300.0) | (zen <= 90.0))
-            if np.any(keep):
-                chunks.append(ev[keep])
+            selected = np.flatnonzero(keep)
+            own_gti = ft1_good_times(hdul, np.asarray(ev["TIME"][selected], dtype=np.float64), p)
+            rejected_ft1 += int(np.count_nonzero(~own_gti))
+            if np.any(own_gti):
+                chunks.append(ev[selected[own_gti]])
+
+    print(f"[gti] Dropped {rejected_ft1:,} events outside their own FT1 intervals", flush=True)
+    if not chunks:
+        raise ValueError(f"No events survived event cuts and FT1 GTIs for {ft1_glob}")
 
     n_tot = sum(len(c) for c in chunks)
     e_all = np.concatenate([np.asarray(c["ENERGY"], dtype=np.float64) for c in chunks])
@@ -245,21 +272,19 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
     run_all = np.concatenate([np.asarray(c["RUN_ID"], dtype=np.int64) for c in chunks]) if has_ids else None
     evid_all = np.concatenate([np.asarray(c["EVENT_ID"], dtype=np.int64) for c in chunks]) if has_ids else None
 
-    # Enforce NASA Fermi-LAT pulsar timing quality cut: FT1 GTI ∩ FT2 (DATA_QUAL == 1 && LAT_CONFIG == 1)
+    # Intersect the file-specific selection with the shared FT2 timing intervals.
     gti_ok = np.ones(len(t_all), dtype=bool)
-    if gti_chunks:
-        ft1_s0 = np.concatenate([g[0] for g in gti_chunks])
-        ft1_s1 = np.concatenate([g[1] for g in gti_chunks])
-        ord_g = np.argsort(ft1_s0)
-        gti_ok &= filter_ft2_timing_gti(t_all, ft1_s0[ord_g], ft1_s1[ord_g])
     if gti_bounds is not None:
         gti_ok &= filter_ft2_timing_gti(t_all, gti_bounds[0], gti_bounds[1])
     n_bad_gti = int(np.sum(~gti_ok))
     if n_bad_gti > 0:
-        print(f"[gti] Dropped {n_bad_gti:,} events failing FT1 GTI & FT2 (DATA_QUAL==1 && LAT_CONFIG==1)", flush=True)
+        print(f"[gti] Dropped {n_bad_gti:,} events failing FT2 (DATA_QUAL==1 && LAT_CONFIG==1)", flush=True)
         e_all, ra_all, dec_all, t_all, et_all = e_all[gti_ok], ra_all[gti_ok], dec_all[gti_ok], t_all[gti_ok], et_all[gti_ok]
         if has_ids:
             run_all, evid_all = run_all[gti_ok], evid_all[gti_ok]
+
+    if not len(t_all):
+        raise ValueError(f"No events survived the FT2 timing selection for {ft1_glob}")
 
     # Deduplicate overlapping FT1 input files using (RUN_ID, EVENT_ID) (or exact tuple fallback)
     if has_ids:
@@ -389,6 +414,8 @@ def main():
         if not (args.ft1_glob and args.source and args.out_bin):
             raise SystemExit("Provide either --batch or all of --ft1-glob, --source, --out-bin")
         jobs.append((args.source, args.ft1_glob, args.out_bin))
+
+    from astropy.io import fits
 
     with fits.open(args.fl16y) as hdul:
         fl_data = hdul[1].data.copy()

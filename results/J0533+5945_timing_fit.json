@@ -2,6 +2,40 @@
   "candidate_name": "4FGL J0533.6+5945",
   "likely_radio_counterpart": "PSR J0534+5945",
   "binary_sha256": "fb939da6e0762a74c2324640142dd011085e1995cb0cc39b5136808688b1bc65",
+  "unbinned_poisson_mle": {
+    "von_mises_K2": {
+      "logL": 210.0624,
+      "AIC": -400.12,
+      "BIC": -344.12,
+      "epoch_mjd": 58041.722024306844,
+      "F0_hz": 5.222039075893043,
+      "F0_1sigma_hz": 2.573e-11,
+      "F1_hz_s": -2.998117194654015e-14,
+      "F1_1sigma_hz_s": 2.903e-19,
+      "RA_deg": 83.4309035525517,
+      "RA_hms": "05:33:43.4169",
+      "east_1sigma_arcsec": 0.414,
+      "DEC_deg": 59.79375752856878,
+      "DEC_dms": "+59:47:37.527",
+      "north_1sigma_arcsec": 0.718
+    },
+    "von_mises_K3": {
+      "logL": 217.2115,
+      "AIC": -408.42,
+      "BIC": -335.61,
+      "epoch_mjd": 58041.722024306844,
+      "F0_hz": 5.2220390758985715,
+      "F0_1sigma_hz": 2.204e-11,
+      "F1_hz_s": -2.9981055326861734e-14,
+      "F1_1sigma_hz_s": 2.495e-19,
+      "RA_deg": 83.43105319638536,
+      "RA_hms": "05:33:43.4528",
+      "east_1sigma_arcsec": 0.384,
+      "DEC_deg": 59.793733117111,
+      "DEC_dms": "+59:47:37.439",
+      "north_1sigma_arcsec": 0.603
+    }
+  },
   "fixed_axis_delta_H4_offsets": {
     "F0_Hz": [
       -1.787568101670947e-11,

@@ -28,7 +28,10 @@ rm -f "${TMP_JSON}"
     --sigma-f 350 --sigma-fdot 1e-14 --sigma-pos 0.06 --h-thresh 75 \
     --out-json "${TMP_JSON}"
 
-echo "=== 5. Assert Scientific Recovery Tolerances, Metadata & Exact CPU-vs-GPU Held-Out H Parity ==="
+echo "=== 5. GTI Unit Tests (per-file FT1 GTI, nested intervals, FT2 intersection) ==="
+python3 scripts/test_fermi_gti.py -v
+
+echo "=== 6. Assert Scientific Recovery Tolerances, Metadata & Exact CPU-vs-GPU Held-Out H Parity ==="
 python3 - "${TMP_JSON}" <<'PY'
 import json, math, struct, sys
 from decimal import Decimal, localcontext

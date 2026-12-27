@@ -16,6 +16,8 @@ import os
 import struct
 import numpy as np
 from scipy.optimize import minimize, brentq
+from scipy.special import i0e
+from decimal import Decimal, localcontext
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -164,6 +166,75 @@ def main():
     H_5d = float(-r5.fun)
     F2_5d = float(r5.x[4] * 1e-24)
 
+    # 3b. Smooth unbinned photon-level Poisson log-likelihood (Kerr 2019 / Pletsch & Clark 2015)
+    # Resolves the discontinuous max_m H_m harmonic-branch cusp into a single smooth maximum
+    # with calibrated full-Hessian marginalized 1-sigma uncertainties.
+    ref_F0_m, ref_F1_m, ref_ra_m, ref_dec_m = F0_best, F1_best, ra_best, dec_best
+    cosd_m = math.cos(math.radians(ref_dec_m))
+    with localcontext() as ctx:
+        ctx.prec = 52
+        Df = Decimal.from_float
+        cf = (Df(ref_F0_m), Df(ref_F1_m), Df(ref_F0_m) * (Df(ref_ra_m) - Df(ra0_hr)), Df(ref_F0_m) * (Df(ref_dec_m) - Df(dec0_deg)))
+        x_mle0 = np.array([float(sum(c * Df(v) for c, v in zip(cf, S[1:, i])) % 1) for i in range(n)], dtype=np.float64)
+    J_mle = np.vstack([
+        1e-11 * (S[1] + (ref_ra_m - ra0_hr) * S[3] + (ref_dec_m - dec0_deg) * S[4]),
+        1e-19 * S[2],
+        (ref_F0_m / (54000.0 * cosd_m)) * S[3],
+        (ref_F0_m / 3600.0) * S[4],
+    ])
+
+    def neg_ll_vm(z, K):
+        ph = x_mle0 + z[:4] @ J_mle
+        logits = np.concatenate([[0.0], np.clip(z[4:4 + K], -12.0, 12.0)])
+        logits -= logits.max()
+        a = np.exp(logits)
+        a /= a.sum()
+        f_phi = np.full_like(ph, a[0])
+        for k in range(K):
+            mu = z[4 + K + 2 * k]
+            kap = math.exp(np.clip(z[4 + K + 2 * k + 1], -3.0, 5.5))
+            f_phi += a[k + 1] * np.exp(kap * (np.cos(2.0 * np.pi * (ph - mu)) - 1.0)) / i0e(kap)
+        return -float(np.sum(np.log(np.maximum(1e-30, (1.0 - w) + w * f_phi))))
+
+    def num_hess_full(fn, z, eps=2e-4):
+        d = len(z)
+        H = np.zeros((d, d))
+        f0 = fn(z)
+        for i in range(d):
+            ei = np.zeros(d); ei[i] = eps
+            fp, fm = fn(z + ei), fn(z - ei)
+            H[i, i] = (fp - 2.0 * f0 + fm) / (eps * eps)
+            for j in range(i + 1, d):
+                ej = np.zeros(d); ej[j] = eps
+                v = (fn(z + ei + ej) - fn(z + ei - ej) - fn(z - ei + ej) + fn(z - ei - ej)) / (4.0 * eps * eps)
+                H[i, j] = H[j, i] = v
+        return H
+
+    unbinned_mle = {}
+    for K, t_start in ((2, [0.5, 0.5, 0.16, 2.2, 0.34, 2.2]),
+                       (3, [0.5, 0.5, 0.0, 0.15, 2.5, 0.25, 2.0, 0.36, 2.5])):
+        fn = lambda z, K=K: neg_ll_vm(z, K)
+        rm = minimize(fn, np.concatenate([np.zeros(4), t_start]), method="Powell",
+                      options={"xtol": 1e-7, "ftol": 1e-8, "maxiter": 15000})
+        rm = minimize(fn, rm.x, method="BFGS", options={"gtol": 1e-5, "maxiter": 500})
+        cov = np.linalg.inv(num_hess_full(fn, rm.x, eps=2e-4))
+        sigs = np.sqrt(np.maximum(0.0, np.diag(cov)[:4]))
+        u = rm.x[:4]
+        F0_m = float(ref_F0_m + u[0] * 1e-11)
+        F1_m = float(ref_F1_m + u[1] * 1e-19)
+        ra_m_deg = float(ref_ra_m * 15.0 + u[2] / (3600.0 * cosd_m))
+        dec_m_deg = float(ref_dec_m + u[3] / 3600.0)
+        unbinned_mle[f"von_mises_K{K}"] = {
+            "logL": round(float(-rm.fun), 4),
+            "AIC": round(float(2 * len(rm.x) + 2 * rm.fun), 2),
+            "BIC": round(float(len(rm.x) * math.log(n) + 2 * rm.fun), 2),
+            "epoch_mjd": epoch_mjd,
+            "F0_hz": F0_m, "F0_1sigma_hz": float(f"{sigs[0]*1e-11:.3e}"),
+            "F1_hz_s": F1_m, "F1_1sigma_hz_s": float(f"{sigs[1]*1e-19:.3e}"),
+            "RA_deg": ra_m_deg, "RA_hms": fmt_hms(ra_m_deg / 15.0), "east_1sigma_arcsec": round(float(sigs[2]), 3),
+            "DEC_deg": dec_m_deg, "DEC_dms": fmt_dms(dec_m_deg), "north_1sigma_arcsec": round(float(sigs[3]), 3),
+        }
+
     # 4. Signed fixed-axis offsets. A change in H has no assumed sigma mapping.
     # Reduce the reference phase once. Apply small phase increments before
     # evaluating harmonics to avoid cancellation across billions of turns.
@@ -252,6 +323,7 @@ def main():
         "candidate_name": "4FGL J0533.6+5945",
         "likely_radio_counterpart": "PSR J0534+5945",
         "binary_sha256": binary_sha256,
+        "unbinned_poisson_mle": unbinned_mle,
         "fixed_axis_delta_H4_offsets": widths,
         "offset_definition": "Signed offsets at Hmax minus 4 with other parameters fixed. No confidence calibration.",
         "top1000_only_fit": {
