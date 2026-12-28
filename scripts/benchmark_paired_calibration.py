@@ -311,6 +311,63 @@ def build_cases(repo: Path):
     return cases
 
 
+def build_exp4_controls(repo: Path, cases: list, mode: str):
+    """Complete missing cells of the original/changed settings x two-seed comparison.
+    'baseline' runs the four baseline settings at the NEW seeds.
+    'crossover' adds the four changed settings at the ORIGINAL seeds.
+    The two existing arms remain in the two original JSON files.
+    """
+    previous_path = repo / "results/injection_recovery_benchmark.json"
+    paired_path = repo / "results/paired_calibration_benchmark.json"
+    prev = json.loads(previous_path.read_text())
+    follow = json.loads(paired_path.read_text())
+    if prev["config"]["trials_max"] != 300 or follow["config"]["trials_max"] != 300:
+        raise ValueError("Expected both 300-trial archives")
+    if any(doc["config"]["h_thresh"] != 75 or not doc["config"]["heldout"] for doc in (prev, follow)):
+        raise ValueError("Expected the held-out H=75 protocol")
+    # These four starting seeds were inferred from the frozen suite, then
+    # checked by reproducing each stored best_subset with the C++ shuffle.
+    # Refuse to infer a seed on an unknown file. New archives log it directly.
+    historical = {
+        "C_f1_3e-14": 36000, "C_f1_6e-14": 37000,
+        "A_bright_midlat_fp60": 8000, "E_single_broad_fp80": 50000,
+    }
+    frozen = (hashlib.sha256(previous_path.read_bytes()).hexdigest() ==
+              "62e1fe10212e58301d6e10e85edea34fe8c307a0025d3afd895dc02f80bb996f")
+    old = {r["case_id"]: r for r in prev["cases"]}
+    updated = {r["case_id"]: r for r in follow["cases"]}
+    cfg = prev["config"]
+    arms = []
+    for c in cases:
+        if c["experiment"] != "Exp4_rescue_ablation":
+            continue
+        after = updated[c["case_id"]]
+        if any(after[k] != v for k, v in c.items()):
+            raise ValueError(f"Follow-up mismatch for {c['case_id']}")
+        before = old[c["block"]]
+        old_seed = before.get("search_seed")
+        if old_seed is None:
+            if not frozen:
+                raise ValueError("Unknown historical input with missing search seeds")
+            old_seed = historical[c["block"]]
+        common = dict(c, experiment="Exp4_matched_controls",
+                      reference_case_id=c["case_id"],
+                      expected_injected_sha256=after["injected_sha256"],
+                      previous_search_seed=old_seed,
+                      followup_search_seed=after["search_seed"],
+                      reference_binary_sha256=follow["config"]["binary_sha256"])
+        arms.append(dict(common, case_id=c["case_id"] + "_baseline_new_seed",
+                         arm="baseline_new_seed", search_seed=after["search_seed"],
+                         db_size=cfg["db_size"], sigma_f=cfg["sigma_f_Hz"],
+                         sigma_fdot=cfg["sigma_fdot_Hz_s"], sigma_pos=cfg["sigma_pos_deg"]))
+        if mode == "crossover":
+            arms.append(dict(common, case_id=c["case_id"] + "_changed_old_seed",
+                             arm="changed_old_seed", search_seed=old_seed))
+    if len(arms) != (8 if mode == "crossover" else 4):
+        raise ValueError("Incomplete Exp 4 design")
+    return arms
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default="./fermi-lattice-gpu")
@@ -318,16 +375,33 @@ def main():
     ap.add_argument("--h-thresh", type=float, default=75.0)
     ap.add_argument("--gpus", type=int, default=1)
     ap.add_argument("--prefetch", type=int, default=4)
-    ap.add_argument("--out-json", default="results/paired_calibration_benchmark.json")
+    ap.add_argument("--out-json")
+    ap.add_argument("--exp4-controls", choices=("baseline", "crossover"),
+                    help="Run only missing Exp 4 controls on matched photon draws (4 or 8 jobs)")
     args = ap.parse_args()
 
     repo = Path(__file__).resolve().parent.parent
+    if args.exp4_controls:
+        if args.trials != 300 or args.h_thresh != 75:
+            ap.error("Exp 4 controls reproduce the archived 300-trial, H=75 protocol")
+        if not args.out_json:
+            args.out_json = f"results/exp4_controls_{args.exp4_controls}.json"
+        protected = { (repo / "results" / name).resolve() for name in
+                      ("paired_calibration_benchmark.json", "injection_recovery_benchmark.json") }
+        if (repo / args.out_json).resolve() in protected:
+            ap.error("Controls need a separate output from the original measurements")
+    elif not args.out_json:
+        args.out_json = "results/paired_calibration_benchmark.json"
     bin_exe = Path(args.binary)
     if not bin_exe.is_absolute():
         bin_exe = repo / bin_exe
     bin_sha = hashlib.sha256(bin_exe.read_bytes()).hexdigest()
 
     cases = build_cases(repo)
+    if args.exp4_controls:
+        cases = build_exp4_controls(repo, cases, args.exp4_controls)
+        if cases[0]["reference_binary_sha256"] != bin_sha:
+            print("WARNING: executable differs from the archived follow-up. Record build differences.", file=sys.stderr)
     n_gpus = max(1, args.gpus)
     print(f"=== fermi-lattice-gpu Paired Calibration Suite ({len(cases)} cases, {args.trials} trials max, {n_gpus} GPUs) ===", flush=True)
 
@@ -343,6 +417,9 @@ def main():
             bg_path = repo / CALIB_BACKGROUNDS[case["bg_key"]]["file"]
             inj_bin = td_path / f"{case['case_id']}.bin"
             truth = inject_case(bg_path, case, inj_bin)
+            if (args.exp4_controls and hashlib.sha256(inj_bin.read_bytes()).hexdigest() !=
+                    case["expected_injected_sha256"]):
+                raise ValueError(f"Injected bytes differ for {case['case_id']}")
             prepared.append((idx, case, inj_bin, truth))
 
         # Run Exp4 db=262k cases first alongside other cases so no single GPU sits waiting at the tail!
@@ -385,6 +462,11 @@ def main():
                 unseen1k = np.sort(w_ord[1000:])
                 sub = res["best_subset"]
                 excl = set(sub)
+                if (not res.get("heldout") or res.get("hstat_n") != 1000 or
+                        res.get("pool_n") != 120 or len(sub) != 80 or len(excl) != 80 or
+                        min(sub) < 0 or max(sub) >= 1000 or
+                        not set(top1k[sub]).issubset(set(w_ord[:120]))):
+                    raise ValueError(f"Invalid photon subset for {case['case_id']}")
                 use920 = np.array([top1k[i] for i in range(1000) if i not in excl], dtype=np.int64)
 
                 p_gpu = res["p_vec"]
@@ -495,8 +577,10 @@ def summarize(records, args, bin_sha, elapsed_s):
         if r["false_lock"]:
             d["false_locks"] += 1
     return {
-        "benchmark": "fermi_lattice_gpu_paired_calibration_v2",
+        "benchmark": ("fermi_exp4_matched_controls" if args.exp4_controls
+                      else "fermi_lattice_gpu_paired_calibration_v2"),
         "config": {
+            "exp4_controls": args.exp4_controls,
             "trials_max": args.trials,
             "h_thresh": args.h_thresh,
             "heldout": True,

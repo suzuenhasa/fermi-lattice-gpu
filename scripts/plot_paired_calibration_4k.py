@@ -55,8 +55,10 @@ def main():
     exp4 = [r for r in cases if r["experiment"] == "Exp4_rescue_ablation"]
 
     tot_rec = sum(1 for r in cases if r["fundamental_recovered"] or r["harmonic_recovered"])
+    tot_fl = data["false_locks"]
     max_dh = data["max_gpu_cpu_H_diff"]
     gpu_name = cfg.get("gpu", "GPU")
+    n_gap = sum(1 for r in exp1 if 69 <= r["n_pulsed_pool120"] <= 79)
 
     fig.text(
         0.105, 0.960,
@@ -65,12 +67,12 @@ def main():
     )
     fig.text(
         0.105, 0.925,
-        f"Filling the 69–79 Photon Gap, Paired Spin-Down Blocks, Prospective F₀/2 Test & Miss Rescues ({tot_rec}/{len(cases)} Recovered, 0 False Locks, Max |ΔH|={max_dh:.5f})",
-        fontsize=14.0, fontweight="bold", color="#0f172a",
+        f"Filling the 69–79 Photon Gap, Paired Spin-Down Blocks, Prospective F₀/2 Test & Miss Rescues ({tot_rec}/{len(cases)} Recovered, {tot_fl} Off-Target, Max |ΔH|={max_dh:.5f})",
+        fontsize=13.8, fontweight="bold", color="#0f172a",
     )
     fig.text(
         0.105, 0.896,
-        f"All 52 cases run at exact production threshold H ≥ {cfg['h_thresh']:.0f}, {cfg['trials_max']} trials max, held-out 920-photon f72 scoring, "
+        f"All {len(cases)} injected cases run at exact production threshold H ≥ {cfg['h_thresh']:.0f}, {cfg['trials_max']} trials max, held-out 920-photon f72 scoring, "
         f"including weaker Tier 2 tail field J1254−4517 (w₂ = 80, mean w₁₂₀ = 0.662).",
         fontsize=9.8, color="#475569",
     )
@@ -80,7 +82,7 @@ def main():
     ax.set_facecolor(C_BG)
     ax.grid(True, color=C_GRID, linewidth=0.7, zorder=0)
     ax.axhspan(69, 79, color="#fef3c7", alpha=0.45, zorder=1, label="Previously unsampled 69–79 gap")
-    ax.axvline(1.22, color=C_FAIL, linestyle="--", linewidth=1.2, zorder=2, label="DB=65k sieve radius (||v|| ≈ 1.22)")
+    ax.axvline(1.22, color=C_FAIL, linestyle="--", linewidth=1.2, zorder=2, label="Est. DB=65k sieve guide (||v|| ≈ 1.22)")
 
     mk_map = {"bright_highlat": "o", "median_highlat": "s", "weak_tier2": "D"}
     for r in exp1:
@@ -97,10 +99,10 @@ def main():
     ax.set_ylim(54, 92)
     ax.set_xlabel("Estimated Min Lattice Norm ||v_true|| (300 draws)", fontsize=9.8, fontweight="bold")
     ax.set_ylabel("Realized Pulsed Photons in Top-120 Pool (p120)", fontsize=9.8, fontweight="bold")
-    ax.set_title("A. Filling the 69–79 Gap & Sieve-Radius Wall (Exp 1, 24 cases)", fontsize=11.2, fontweight="bold", loc="left", pad=8)
+    ax.set_title(f"A. Filling the 69–79 Gap & Est. Sieve Guide (Exp 1, {len(exp1)} cases)", fontsize=11.0, fontweight="bold", loc="left", pad=8)
     leg_a = [
-        mpatches.Patch(facecolor="#fef3c7", edgecolor="#d97706", alpha=0.7, label="69–79 gap (14 new draws)"),
-        plt.Line2D([0], [0], color=C_FAIL, linestyle="--", linewidth=1.2, label="Sieve wall ||v|| ≈ 1.22"),
+        mpatches.Patch(facecolor="#fef3c7", edgecolor="#d97706", alpha=0.7, label=f"69–79 gap ({n_gap} new draws)"),
+        plt.Line2D([0], [0], color=C_FAIL, linestyle="--", linewidth=1.2, label="Est. sieve guide ||v|| ≈ 1.22"),
         plt.Line2D([0], [0], marker="o", color="w", markerfacecolor="#475569", markeredgecolor="#0f172a", markersize=7, label="J1814 (w₂=438)"),
         plt.Line2D([0], [0], marker="s", color="w", markerfacecolor="#475569", markeredgecolor="#0f172a", markersize=7, label="J1526 (w₂=154)"),
         plt.Line2D([0], [0], marker="D", color="w", markerfacecolor="#475569", markeredgecolor="#0f172a", markersize=7, label="J1254 (w₂=80, weak)"),
@@ -193,52 +195,64 @@ def main():
     ax.set_title("C. Prospective F₀/2 Spin-ID Validation (Exp 3, 6 fresh cases)", fontsize=11.2, fontweight="bold", loc="left", pad=8)
     ax.legend(loc="lower right", fontsize=8.0, frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1")
 
-    # ── Panel D: Exp 4 — Targeted Rescue Ablations on Missed Strong Pulsars ──
+    # ── Panel D: Exp 4 — Full 2x2 Matched-Seed Crossover Matrix (Setting vs Seed) ──
     ax = axes[1, 1]
     ax.set_facecolor(C_BG)
-    ax.grid(True, axis="y", color=C_GRID, linewidth=0.7, zorder=0)
     prev = json.loads((repo / "results/injection_recovery_benchmark.json").read_text())
     prev_map = {c["case_id"]: c for c in prev["cases"]}
-    lbl4 = {
-        "E4_rescue_f1_3e-14_sfd5e-14": "C: |F₁|=3e−14\n→ σ_fdot=5e−14",
-        "E4_rescue_f1_6e-14_sfd5e-14": "C: |F₁|=6e−14\n→ σ_fdot=5e−14",
-        "E4_rescue_midlat60_db262k":   "A: Mid-Lat 60%\n→ DB=262k (4×)",
-        "E4_rescue_broad80_db262k":    "E: Broad κ=3\n→ DB=262k (4×)",
-    }
-    xs = np.arange(len(exp4))
-    bw = 0.34
-    before_h = [prev_map[r["block"]]["gpu_best_H"] for r in exp4]
-    after_h  = [r["gpu_best_H"] for r in exp4]
-    after_c  = [C_REC if r["fundamental_recovered"] else (C_HARM if r["harmonic_recovered"] else C_MISS) for r in exp4]
-    ax.bar(xs - bw / 2, before_h, width=bw, color="#cbd5e1", edgecolor="#475569", linewidth=0.7, zorder=3)
-    b2 = ax.bar(xs + bw / 2, after_h, width=bw, color=after_c, edgecolor="#0f172a", linewidth=0.7, zorder=3)
-    ax.axhline(cfg["h_thresh"], color=C_FAIL, linestyle="--", linewidth=1.1, zorder=4)
-    ymax_d = max(max(after_h + before_h) * 1.24, 150)
-    ax.set_ylim(0, ymax_d)
-    for b, r in zip(b2, exp4):
-        if r["fundamental_recovered"]:
-            tag = f"RESCUED!\nt={r['trials_run']} (H={r['gpu_best_H']:.0f})"
-            tc = C_REC
-            yt = b.get_height() + ymax_d * 0.025
-        elif r["harmonic_recovered"]:
-            tag = f"RESCUED (2F₀)!\nt={r['trials_run']} (H={r['gpu_best_H']:.0f})"
-            tc = "#b45309"
-            yt = b.get_height() + ymax_d * 0.025
-        else:
-            tag = f"STILL MISS\n(H={r['gpu_best_H']:.1f})"
-            tc = "#64748b"
-            yt = max(b.get_height(), cfg["h_thresh"]) + ymax_d * 0.025
-        ax.text(b.get_x() + b.get_width() / 2, yt, tag, ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=tc)
-    ax.set_xticks(xs)
-    ax.set_xticklabels([lbl4.get(r["case_id"], r["case_id"]) for r in exp4], fontsize=8.5)
-    ax.set_ylabel("Best Held-Out GPU H₅", fontsize=9.8, fontweight="bold")
-    ax.set_title("D. Rescuing Previously Missed H > 450–1,429 Pulsars (Exp 4)", fontsize=11.2, fontweight="bold", loc="left", pad=8)
-    leg_d = [
-        mpatches.Patch(facecolor="#cbd5e1", edgecolor="#475569", label="Baseline (σ_fdot=1e−14, DB=65k)"),
-        mpatches.Patch(facecolor=C_REC, edgecolor="#0f172a", label="Rescued by Targeted Config"),
-        mpatches.Patch(facecolor=C_MISS, edgecolor="#0f172a", label="Still Missed under Rescue Config"),
+    xover_path = repo / "results/exp4_controls_crossover.json"
+    xover_map = {}
+    if xover_path.exists():
+        xover = json.loads(xover_path.read_text())
+        for c in xover["cases"]:
+            xover_map[(c["reference_case_id"], c["arm"])] = c
+
+    row_order = [
+        ("E4_rescue_f1_6e-14_sfd5e-14", "|F₁|=6e−14\n→ σ_fdot=5e−14\n(CAUSAL WIN)"),
+        ("E4_rescue_broad80_db262k",    "Broad κ=3\n→ DB=262k\n(SEED EFFECT)"),
+        ("E4_rescue_f1_3e-14_sfd5e-14", "|F₁|=3e−14\n→ σ_fdot=5e−14\n(0/4 miss)"),
+        ("E4_rescue_midlat60_db262k",   "Mid-Lat 60%\n→ DB=262k\n(0/4 miss)"),
     ]
-    ax.legend(handles=leg_d, loc="upper right", fontsize=7.8, frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1")
+    exp4_map = {r["case_id"]: r for r in exp4}
+    col_labels = ["Baseline\n(old seed)", "Baseline\n(new seed)", "Changed\n(old seed)", "Changed\n(new seed)"]
+
+    for yi, (cid, rlbl) in enumerate(row_order):
+        r_after = exp4_map[cid]
+        r_orig = prev_map[r_after["block"]]
+        r_base_new = xover_map.get((cid, "baseline_new_seed"))
+        r_chg_old  = xover_map.get((cid, "changed_old_seed"))
+        cells = [r_orig, r_base_new, r_chg_old, r_after]
+        for xi, cell in enumerate(cells):
+            if cell is None:
+                continue
+            hit = bool(cell["fundamental_recovered"])
+            harm = bool(cell["harmonic_recovered"])
+            if hit:
+                fc, tc = C_REC, "#ffffff"
+                lbl = f"HIT t={cell['trials_run']}\nH={cell['gpu_best_H']:.0f}"
+            elif harm:
+                fc, tc = C_HARM, "#ffffff"
+                lbl = f"2F₀ t={cell['trials_run']}\nH={cell['gpu_best_H']:.0f}"
+            else:
+                fc, tc = "#e2e8f0", "#334155"
+                lbl = f"MISS\nH={cell['gpu_best_H']:.1f}"
+            rect = mpatches.FancyBboxPatch(
+                (xi - 0.44, yi - 0.40), 0.88, 0.80,
+                boxstyle="round,pad=0.02,rounding_size=0.08",
+                facecolor=fc, edgecolor="#ffffff", linewidth=1.2,
+            )
+            ax.add_patch(rect)
+            ax.text(xi, yi, lbl, ha="center", va="center", fontsize=8.3, fontweight="bold", color=tc)
+
+    ax.axvline(1.5, color="#334155", linestyle="--", linewidth=1.1, alpha=0.7)
+    ax.set_xlim(-0.55, 3.55)
+    ax.set_ylim(len(row_order) - 0.45, -0.55)
+    ax.set_xticks(range(4))
+    ax.set_xticklabels(col_labels, fontsize=8.8, fontweight="bold")
+    ax.set_yticks(range(len(row_order)))
+    ax.set_yticklabels([x[1] for x in row_order], fontsize=8.1)
+    ax.set_xlabel("Matched-Seed 2×2 Crossover Arm (300 trials, H ≥ 75)", fontsize=9.8, fontweight="bold")
+    ax.set_title("D. Exp 4 Matched-Seed 2×2 Crossover: Causal vs Seed Effect", fontsize=11.0, fontweight="bold", loc="left", pad=8)
 
     handles = [
         mpatches.Patch(facecolor=C_REC, edgecolor="#0f172a", label="Fundamental Recovered (H ≥ 75)"),
