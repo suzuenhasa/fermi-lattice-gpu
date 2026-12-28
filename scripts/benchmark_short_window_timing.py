@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-benchmark_short_window_timing.py — Strictly Paired Full-Span (18.4 yr) vs Short-Window W2 (3.68 yr)
+benchmark_short_window_timing.py — Full-Span (18.4 yr) vs Short-Window W2 (3.68 yr)
 Spin-Down, Timing-Noise (F2), and Midpoint-Glitch (Delta-F) Injection Calibration.
 
 Directly tests blind GPU recovery on real FL16Y J1704.8-4030 backgrounds (18.4-yr full span vs
@@ -15,7 +15,7 @@ each span:
   6. glitch_1.48e-8  : F1 = -5.0e-14 Hz/s, F2 = 0, midpoint step Delta-F = +1.48e-8 Hz at t = 0
 
 Also includes a 4-case wider-prior short-window arm (W2, sigma_fdot = 5e-13 Hz/s) spanning
-|F1| = 5e-14, 1.5e-13, 5e-13, and 1.5e-12 Hz/s (Vela-class young pulsar regime).
+|F1| = 5e-14, 1.5e-13, 5e-13, and 1.5e-12 Hz/s.
 """
 
 import argparse
@@ -62,7 +62,8 @@ def eval_exact_perturbed_phases(p_base, S, f2=0.0, glitch_df=0.0):
 
 def best_quadratic_fit_params(p_base, S_sub, w_sub, f2=0.0, glitch_df=0.0):
     """Weighted least-squares quadratic (dphi0, dF0, dF1) absorbing F2 or midpoint glitch."""
-    t = S_sub[1]
+    # Phase residuals are unwrapped. This is not an H-statistic maximizer.
+    t = np.asarray(S_sub[1], dtype=np.float64)
     pert = np.zeros_like(t)
     if f2 != 0.0:
         pert += (f2 / 6.0) * (t ** 3)
@@ -70,15 +71,22 @@ def best_quadratic_fit_params(p_base, S_sub, w_sub, f2=0.0, glitch_df=0.0):
         pert += np.where(t > 0.0, glitch_df * t, 0.0)
     if np.all(pert == 0.0):
         return list(p_base), 0.0
-    A = np.column_stack([np.ones_like(t), t, 0.5 * t * t])
-    W = w_sub ** 2
-    coef = np.linalg.lstsq(A * np.sqrt(W)[:, None], pert * np.sqrt(W), rcond=None)[0]
+    # With seconds spanning years, the quadratic column is ~1e16 times
+    # the intercept. Default least-squares rank truncation can drop it.
+    scale = float(np.max(np.abs(t)))
+    u = t / scale  # a nonzero perturbation implies scale > 0
+    A = np.column_stack([np.ones_like(u), u, 0.5 * u * u])
+    w = np.asarray(w_sub, dtype=np.float64)
+    W = w ** 2
+    coef, _, rank, _ = np.linalg.lstsq(A * w[:, None], pert * w, rcond=None)
+    if rank != 3:
+        raise ValueError("Quadratic phase fit needs three distinct weighted times")
     res = pert - A @ coef
     rms = float(np.sqrt(np.sum(W * res * res) / np.sum(W)))
     p_quad = list(p_base)
     p_quad[0] += float(coef[0])
-    p_quad[1] += float(coef[1])
-    p_quad[2] += float(coef[2])
+    p_quad[1] += float(coef[1] / scale)
+    p_quad[2] += float(coef[2] / (scale * scale))
     return p_quad, rms
 
 
@@ -173,7 +181,7 @@ def inject_timing_case(bg_path: Path, case: dict, out_path: Path):
 
 def build_cases():
     """
-    16 strictly paired cases on real J1704-4030 full-span (18.4 yr) vs W2 (3.68 yr):
+    16 runs paired within each span on real J1704-4030 full-span (18.4 yr) vs W2 (3.68 yr):
       - 6 paired variants on full_18yr (sigma_f=50, sigma_fdot=5e-14)
       - 6 paired variants on short_w2  (sigma_f=50, sigma_fdot=5e-14)
       - 4 wider-prior spin-down variants on short_w2 (sigma_f=50, sigma_fdot=5e-13)
@@ -199,7 +207,7 @@ def build_cases():
         sigma_f=50.0, sigma_pos=0.06, db_size=65536,
     )
     cases = []
-    # Arm 1: Full 18.4-yr span (sigma_fdot=5e-14), identical realization & search seed
+    # Arm 1: Full 18.4-yr span (sigma_fdot=5e-14), shared W2 realization & search seed
     for vname, f1, f2, gdf in variants:
         cases.append({
             **common,
@@ -212,7 +220,7 @@ def build_cases():
             "realization_seed": 994411,
             "search_seed": 600000,
         })
-    # Arm 2: Short 3.68-yr W2 window (sigma_fdot=5e-14), identical realization & search seed
+    # Arm 2: Short 3.68-yr W2 window (sigma_fdot=5e-14), shared W2 realization & search seed
     for vname, f1, f2, gdf in variants:
         cases.append({
             **common,
@@ -262,7 +270,7 @@ def main():
 
     cases = build_cases()
     n_gpus = max(1, args.gpus)
-    print(f"=== Short-Window vs Full-Span Paired Timing Calibration ({len(cases)} cases, {args.trials} trials, {n_gpus} GPUs) ===", flush=True)
+    print(f"=== Short-Window vs Full-Span Timing Calibration (paired within each span) ({len(cases)} cases, {args.trials} trials, {n_gpus} GPUs) ===", flush=True)
 
     t0_all = time.monotonic()
     records = [None] * len(cases)

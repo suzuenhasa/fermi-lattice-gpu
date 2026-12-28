@@ -30,6 +30,8 @@ rm -f "${TMP_JSON}"
 
 echo "=== 5. GTI Unit Tests & Primary K=2 PAR Refold Check ==="
 python3 scripts/test_fermi_gti.py -v
+python3 scripts/test_fermi_window.py -v
+python3 scripts/test_short_window_quadratic.py -v
 python3 scripts/check_j0534_par.py --par results/J0534_K2_gamma.par
 
 echo "=== 6. Assert Scientific Recovery Tolerances, Metadata & Exact CPU-vs-GPU Held-Out H Parity (Low & High Freq) ==="

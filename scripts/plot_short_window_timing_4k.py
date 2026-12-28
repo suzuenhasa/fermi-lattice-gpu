@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-plot_short_window_timing_4k.py — 3-Panel 4K Verification Plate for the Paired Full-Span
+plot_short_window_timing_4k.py — 3-Panel 4K Verification Plate for the Full-Span
 vs Short-Window (3.68 yr) Timing-Noise / Glitch / Spin-Down Calibration & Real-Sky Tier 3A
 W2 / W4 / ILT J003904.45+625711.4 Search.
 """
@@ -47,8 +47,8 @@ def main():
     )
     fig.text(
         0.5, 0.918,
-        f"16 paired J1704-4030 timing injections (max |ΔH| = {cal['max_gpu_cpu_H_diff']:.6f}, 0 false locks) + "
-        f"34 blind real-sky passes (10,200 trials: W2, W4, and radio-pinned ILT J003904.45+625711.4)",
+        f"16 J1704-4030 runs (paired within each span) (max |ΔH| = {cal['max_gpu_cpu_H_diff']:.6f}, 0 false locks) + "
+        f"34 blind real-sky passes (10,200 trials: W2, W4, and radio-centered ILT J003904.45+625711.4)",
         ha="center", va="center", fontsize=10.0, color="#475569",
     )
 
@@ -57,7 +57,7 @@ def main():
         ("ctrl_f1_5e-14",   "Baseline F₁ = −5×10⁻¹⁴"),
         ("f1_1.5e-13",      "High F₁ = −1.5×10⁻¹³"),
         ("f1_5.0e-13",      "Extreme F₁ = −5×10⁻¹³"),
-        ("f1_1.5e-12_vela", "Vela F₁ = −1.5×10⁻¹²"),
+        ("f1_1.5e-12_vela", "F₁ = −1.5×10⁻¹²"),
         ("curv_f2_2.4e-25", "Noise F₂ = 2.4×10⁻²⁵"),
         ("curv_f2_6.0e-25", "Strong F₂ = 6.0×10⁻²⁵"),
         ("glitch_1.48e-8",  "Glitch ΔF = 1.48×10⁻⁸"),
@@ -68,7 +68,7 @@ def main():
         ("w2_3p7yr_sfd5e-13",  "W2 3.68 yr\nσ_fdot = 5e−13"),
     ]
 
-    # ── Panel A: Paired 18.4-yr vs 3.68-yr Recovery Matrix ──
+    # ── Panel A: 18.4-yr vs 3.68-yr Recovery Matrix ──
     axA.set_facecolor(C_BG)
     for yi, (vkey, _) in enumerate(row_defs):
         for xi, (akey, _) in enumerate(col_defs):
@@ -96,7 +96,7 @@ def main():
     axA.set_xticklabels([c[1] for c in col_defs], fontsize=8.6, fontweight="bold")
     axA.set_yticks(range(len(row_defs)))
     axA.set_yticklabels([r[1] for r in row_defs], fontsize=8.3, fontweight="bold")
-    axA.set_title("A. Paired Blind Recovery: 18.4 yr vs 3.68 yr W2 (J1704-4030)", fontsize=10.8, fontweight="bold", loc="left", pad=8)
+    axA.set_title("A. Blind Recovery: 18.4 yr vs 3.68 yr W2 (J1704-4030)", fontsize=10.8, fontweight="bold", loc="left", pad=8)
 
     # ── Panel B: Blind GPU H5 Rescue Under Spin-Down, Timing Noise & Glitch ──
     axB.set_facecolor(C_BG)
@@ -127,7 +127,7 @@ def main():
     axB.set_title("B. Blind Signal Recovery Across Perturbations (3/6 Full vs 6/6 W2)", fontsize=10.8, fontweight="bold", loc="left", pad=8)
     axB.legend(loc="upper right", fontsize=8.0, frameon=True, facecolor="#ffffff", edgecolor="#cbd5e1")
 
-    # ── Panel C: All 34 Real-Sky Short-Window & Radio-Pinned Blind Passes ──
+    # ── Panel C: All 34 Real-Sky Short-Window & Radio-Centered Blind Passes ──
     axC.set_facecolor(C_BG)
     axC.grid(True, axis="y", color=C_GRID, linewidth=0.7, zorder=0)
 
@@ -175,7 +175,7 @@ def main():
     axC.set_xlim(-0.7, len(order_sky) - 0.3)
     axC.set_ylim(0, 84)
     axC.set_ylabel("Best Held-Out H₅ (300 Trials)", fontsize=9.2, fontweight="bold")
-    axC.set_title("C. Real-Sky Short-Window & Radio-Pinned Passes (34 Jobs, 10,200 Trials, 0 Locks, Max H₅ = 45.65, Max Unseen = 6.64)",
+    axC.set_title("C. Real-Sky Short-Window & Radio-Centered Passes (34 Jobs, 10,200 Trials, 0 Locks, Max H₅ = 45.65, Max Unseen = 6.64)",
                   fontsize=10.8, fontweight="bold", loc="left", pad=8)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
