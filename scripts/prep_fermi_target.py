@@ -212,7 +212,47 @@ def ft1_good_times(hdul, times, path):
     return filter_ft2_timing_gti(times, *ordered_gti(gd["START"], gd["STOP"]))
 
 
-def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photons, sigma_f_ref, zenith_max, gti_bounds):
+def _window_reference(header):
+    """Check the standard local LAT clock before comparing raw MET to FT2 and FT1 GTIs."""
+    if str(header.get("TIMESYS", "")).strip().upper() != "TT":
+        raise ValueError("Windowed LAT input must have TIMESYS=TT")
+    if str(header.get("TIMEREF", "LOCAL")).strip().upper() != "LOCAL":
+        raise ValueError("Supply unbarycentered local spacecraft events")
+    units = str(header.get("TIMEUNIT", "s")).strip().lower()
+    if units not in ("s", "sec", "second", "seconds") or float(header.get("TIMEZERO", 0.0)) != 0:
+        raise ValueError("Window mode expects seconds of LAT MET with TIMEZERO=0")
+    if "MJDREFI" in header and "MJDREFF" in header:
+        ref = float(header["MJDREFI"]) + float(header["MJDREFF"])
+    elif "MJDREF" in header:
+        ref = float(header["MJDREF"])
+    else:
+        raise ValueError("Missing MJD reference epoch")
+    if not np.isfinite(ref) or abs(ref - 51910.00074287037) > 1e-9:
+        raise ValueError("Expected the Fermi MET reference epoch in TT")
+    return ref
+
+
+def select_weighted_window(t_met, weights, header, window_mjd, n_photons):
+    """Choose the top events within [start, stop) TT MJD after full-span weighting."""
+    start, stop = map(float, window_mjd)
+    if not (np.isfinite(start) and np.isfinite(stop) and start < stop and n_photons > 0):
+        raise ValueError("Require increasing finite MJD bounds and positive photon count")
+    ref = _window_reference(header)
+    t = np.asarray(t_met, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if t.ndim != 1 or t.shape != w.shape or not np.isfinite(t).all() or not np.isfinite(w).all():
+        raise ValueError("Supply matching finite time and weight arrays")
+    if np.any(np.diff(t) < 0):
+        raise ValueError("Expected time-sorted events")
+    lo, hi = (start - ref) * 86400.0, (stop - ref) * 86400.0
+    ids = np.flatnonzero((t >= lo) & (t < hi) & (w > 0.005))
+    if ids.size < n_photons:
+        raise ValueError(f"Only {ids.size} eligible photons in [{start}, {stop}), need {n_photons}")
+    order = np.argsort(-w[ids], kind="stable")
+    return np.sort(ids[order[:n_photons]])
+
+
+def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photons, sigma_f_ref, zenith_max, gti_bounds, window_mjd=None, override_pos=None):
     from astropy.coordinates import SkyCoord
     from astropy.io import fits
     from pint.fermi_toas import get_Fermi_TOAs
@@ -225,6 +265,9 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
     src_name = str(fl_row["Source_Name"]).strip()
     ra0 = float(fl_row["RAJ2000"])
     dec0 = float(fl_row["DEJ2000"])
+    if override_pos is not None:
+        ra0, dec0 = float(override_pos[0]), float(override_pos[1])
+        print(f"[pos] Overriding catalog position with target RA={ra0:.8f} deg, DEC={dec0:+.8f} deg", flush=True)
     r95_arcmin = float(fl_row["Conf_95_SemiMajor"]) * 60.0
     print(
         f"\n[catalog] {src_name} | RA={ra0:.5f} deg DEC={dec0:+.5f} deg | "
@@ -245,6 +288,8 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
     for p in ft1_paths:
         with fits.open(p, memmap=False) as hdul:
             ev = hdul["EVENTS"].data
+            if window_mjd is not None:
+                _window_reference(hdul["EVENTS"].header)
             if template_hdr is None:
                 template_hdr = hdul["EVENTS"].header.copy()
                 primary_hdr = hdul[0].header.copy()
@@ -310,8 +355,15 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
     print(f"[ft1] {n_tot:,} P8R3_SOURCE events | MET=[{t_all[0]:.1f}, {t_all[-1]:.1f}] ({(t_all[-1]-t_all[0])/86400/365.25:.2f} yr)", flush=True)
 
     w_all = compute_bayesian_weights(e_all, ra_all, dec_all, psf_q, ra0, dec0, fl_row, fl_data, r_max=2.5)
-    n_keep = min(n_photons, int(np.sum(w_all > 0.005)))
-    top_idx = np.sort(np.argsort(w_all)[::-1][:n_keep])
+    if window_mjd is None:
+        n_keep = min(n_photons, int(np.sum(w_all > 0.005)))
+        top_idx = np.sort(np.argsort(w_all)[::-1][:n_keep])
+    else:
+        # Supply full-span FT1. Keep the same exposure calibration, then select
+        # by local TT date before truncation. PINT builds a fresh window epoch.
+        top_idx = select_weighted_window(t_all, w_all, template_hdr, window_mjd, n_photons)
+        n_keep = len(top_idx)
+        print(f"[window] TT MJD [{window_mjd[0]}, {window_mjd[1]}) over full-span weights", flush=True)
     ws = np.sort(w_all[top_idx])[::-1]
     print(
         f"[select] Top {n_keep} photons: w_max={ws[0]:.4f}, #10={ws[min(9,n_keep-1)]:.4f}, "
@@ -336,6 +388,9 @@ def prepare_one_target(ft1_glob, fl_data, fl_names, source_sub, out_bin, n_photo
         ):
             if k in template_hdr:
                 ev_hdu.header[k] = template_hdr[k]
+        if window_mjd is not None and "MJDREFI" not in ev_hdu.header:
+            ev_hdu.header["MJDREFI"] = 51910
+            ev_hdu.header["MJDREFF"] = _window_reference(template_hdr) - 51910.0
         if "TIMEREF" not in ev_hdu.header:
             ev_hdu.header["TIMEREF"] = "LOCAL"
         if "TIMESYS" not in ev_hdu.header:
@@ -403,6 +458,10 @@ def main():
     ap.add_argument("--n-photons", type=int, default=2000, help="Top-weighted photons to export (default: 2000)")
     ap.add_argument("--sigma-f-ref", type=float, default=300.0, help="Reference F0 for PINT designmatrix scaling")
     ap.add_argument("--zenith-max", type=float, default=105.0, help="Max zenith angle deg (default: 105)")
+    ap.add_argument("--window-mjd", nargs=2, type=float, metavar=("START", "STOP"),
+                    help="Select [START, STOP) in local TT MJD after full-range weighting. Supply all FT1 files.")
+    ap.add_argument("--override-pos", nargs=2, type=float, metavar=("RA_DEG", "DEC_DEG"),
+                    help="Override catalog RAJ2000/DEJ2000 with an external counterpart position (e.g. radio source)")
     args = ap.parse_args()
 
     jobs = []
@@ -430,7 +489,7 @@ def main():
     print(f"[pint] FT2 ready! Processing {len(jobs)} targets...", flush=True)
 
     for src_sub, glob_pat, out_p in jobs:
-        prepare_one_target(glob_pat, fl_data, fl_names, src_sub, out_p, args.n_photons, args.sigma_f_ref, args.zenith_max, gti_bounds)
+        prepare_one_target(glob_pat, fl_data, fl_names, src_sub, out_p, args.n_photons, args.sigma_f_ref, args.zenith_max, gti_bounds, window_mjd=args.window_mjd, override_pos=args.override_pos)
 
 
 if __name__ == "__main__":
