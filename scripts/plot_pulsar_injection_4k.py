@@ -81,7 +81,8 @@ def main():
     n_fund = data["recovered_fundamental"]
     n_harm = data["recovered_harmonic"]
     n_null = data["null_cases"]
-    n_fl = data["false_locks"]
+    n_null_fl = sum(1 for r in cases if r["pulsed_frac"] == 0.0 and r["false_lock"])
+    n_tot_fl = data["false_locks"]
     max_dh = data["max_gpu_cpu_H_diff"]
     gpu_name = cfg.get("gpu", "GPU")
     fig.text(
@@ -91,8 +92,8 @@ def main():
     )
     fig.text(
         0.065, 0.925,
-        f"End-to-End Sensitivity Across 6 Astrophysical Axes ({n_fund + n_harm}/{n_inj} Recovered, {n_fl}/{n_null} Null False Locks, Max |GPU−CPU| = {max_dh:.5f})",
-        fontsize=16.5, fontweight="bold", color="#0f172a",
+        f"End-to-End Sensitivity Across 6 Axes ({n_fund + n_harm}/{n_inj} Recovered [{n_fund}+{n_harm}×2F₀], {n_null_fl}/{n_null} Null & {n_tot_fl}/{len(cases)} Total False Locks, Max |ΔH|={max_dh:.5f})",
+        fontsize=14.8, fontweight="bold", color="#0f172a",
     )
     fig.text(
         0.065, 0.896,
@@ -107,7 +108,7 @@ def main():
     ax.set_facecolor(C_BG)
     swA = [r for r in cases if r["sweep"] == "A_fp_weight"]
     bgs = ["bright_midlat", "bright_highlat", "median_highlat", "faint_highlat"]
-    bg_labels = ["J1639−5146\nw2=735 (mid)", "J1814+3134\nw2=438 (J0534)", "J1526−3810\nw2=154 (J1622)", "J0131−5347\nw2=116 (faint)"]
+    bg_labels = ["J1639−5146\nw2=735 (mid)", "J1814+3134\nw2=438 (~J0534)", "J1526−3810\nw2=154 (~J1622)", "J0131−5347\nw2=116 (faint)"]
     fps = sorted({r["pulsed_frac"] for r in swA})
     lookupA = {(r["bg_key"], r["pulsed_frac"]): r for r in swA}
 
@@ -153,9 +154,9 @@ def main():
         yval = r["trials_run"] if (r["fundamental_recovered"] or r["harmonic_recovered"]) else cfg["trials_max"] * 1.15
         ax.scatter(r["true_H5_top1k"], yval, s=55, color=c, marker=mk, edgecolors="#0f172a", linewidths=0.5, zorder=3)
 
-    # Overlay our 2 real Prime51 discoveries!
-    ax.scatter([329.0], [67], s=140, marker="*", color="#2563eb", edgecolors="#0f172a", linewidths=0.8, zorder=5, label="Real PSR J0534+5945 (t=67)")
-    ax.scatter([195.0], [107], s=140, marker="*", color="#7c3aed", edgecolors="#0f172a", linewidths=0.8, zorder=5, label="Real PSR J1622−7204 (t=107)")
+    # Overlay our 2 real Prime51 discoveries using exact blind top-1,000 H5 from exported search params
+    ax.scatter([313.90], [67], s=140, marker="*", color="#2563eb", edgecolors="#0f172a", linewidths=0.8, zorder=5, label="Real PSR J0534+5945 (blind H₅=314, t=67)")
+    ax.scatter([198.18], [107], s=140, marker="*", color="#7c3aed", edgecolors="#0f172a", linewidths=0.8, zorder=5, label="Real PSR J1622−7204 (blind H₅=198, t=107)")
     ax.axhline(cfg["trials_max"], color=C_FAIL, linestyle="--", linewidth=1.0, alpha=0.8, zorder=2)
     ax.set_xscale("log")
     ax.set_yscale("log")

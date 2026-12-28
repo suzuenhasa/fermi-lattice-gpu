@@ -9,10 +9,10 @@ for fermi-lattice-gpu across 6 astrophysical axes on real GTI-clean Fermi-LAT ba
   E. Pulse morphology (sharp single, medium single, broad single, narrow & broad double-peak)
   F. Unmodified real-background null controls (f_p = 0)
 
-Uses exact sub-period phase-shift injection preserving real Fermi-LAT exposure gaps,
-photon weights, GTI cadence, and exact S[2] = 0.5 * S[1]^2 timing geometry.
-Every GPU winner is independently checked with 52-digit Decimal CPU folding (search 920,
-all 2,000, and zero-leakage unseen lower-ranked 1,000 photons).
+Shifts phases within the stored timing model. Uses real background weights and
+cadence. Shifted events are not reprocessed through the original FT1/FT2 GTIs.
+Every GPU winner is checked with 52-digit Decimal CPU folding on the 920 scoring
+photons and the lower-ranked 1,000. Half-frequency scores are diagnostics only.
 """
 
 import argparse
@@ -90,7 +90,7 @@ def sample_pulse_phases(rng: np.random.Generator, count: int, profile: str) -> n
     return np.mod(ph, 1.0)
 
 
-def eval_phases_decimal(p_vec, S, p_f72=None):
+def eval_phases_decimal(p_vec, S, p_f72=None, *, divisor=1):
     """Exact 52-digit Decimal rotational phases in [0, 1); uses exact 3-limb p_f72 when provided."""
     with localcontext() as ctx:
         ctx.prec = 52
@@ -106,7 +106,8 @@ def eval_phases_decimal(p_vec, S, p_f72=None):
                    pD[2] * D(float(S[2, j])) +
                    pD[3] * D(float(S[3, j])) +
                    pD[4] * D(float(S[4, j])))
-            out[j] = float(acc % 1) % 1.0
+            # Keep the integer cycle parity for half-frequency folds.
+            out[j] = float((acc % divisor) / divisor) % 1.0
         return out
 
 
@@ -301,7 +302,7 @@ def build_cases(smoke: bool = False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default="./fermi-lattice-gpu")
-    ap.add_argument("--trials", type=int, default=150, help="Max trials per case (early-stops on H >= h_thresh)")
+    ap.add_argument("--trials", type=int, default=300, help="Max trials per case (early-stops on H >= h_thresh)")
     ap.add_argument("--seed", type=int, default=5000, help="Base search RNG seed")
     ap.add_argument("--db-size", type=int, default=65536)
     ap.add_argument("--sigma-f", type=float, default=350.0)
@@ -311,7 +312,7 @@ def main():
     ap.add_argument("--gpus", type=int, default=1, help="Number of GPUs to run cases across in parallel")
     ap.add_argument("--prefetch", type=int, default=4, help="CPU lattice prep prefetch threads per GPU")
     ap.add_argument("--only-sweeps", default="", help="Comma-separated sweep names to run (optional)")
-    ap.add_argument("--out-json", default="results/injection_recovery_benchmark.json")
+    ap.add_argument("--out-json", help="Output path. Filtered runs default to a separate .partial.json file.")
     ap.add_argument("--smoke", action="store_true", help="Run 3-case quick smoke test")
     args = ap.parse_args()
 
@@ -321,10 +322,18 @@ def main():
         bin_exe = repo / bin_exe
 
     cases = build_cases(smoke=args.smoke)
+    # Assign seeds before filtering so a sweep replays exactly the same draws.
+    seeds = {c["case_id"]: args.seed + i * 1000 for i, c in enumerate(cases, 1)}
+    if args.out_json is None:
+        suffix = ".partial" if args.only_sweeps else ""
+        args.out_json = f"results/injection_recovery_benchmark{suffix}.json"
     if args.only_sweeps:
         keep = {s.strip() for s in args.only_sweeps.split(",") if s.strip()}
         cases = [c for c in cases if c["sweep"] in keep]
+    if not cases:
+        ap.error("No matching sweeps")
     n_gpus = max(1, args.gpus)
+    args.binary_sha256 = hashlib.sha256(bin_exe.read_bytes()).hexdigest()
     print(f"=== fermi-lattice-gpu Synthetic Pulsar Injection-and-Recovery Benchmark ===")
     print(f"Cases: {len(cases)} | GPUs={n_gpus} | trials_max={args.trials} | sigma_f={args.sigma_f} Hz | sigma_fdot={args.sigma_fdot:.1e} | sigma_pos={args.sigma_pos} deg | h_thresh={args.h_thresh}", flush=True)
 
@@ -362,7 +371,7 @@ def main():
                     str(bin_exe),
                     "--input", str(inj_bin),
                     "--trials", str(args.trials),
-                    "--seed", str(args.seed + idx * 1000),
+                    "--seed", str(seeds[case["case_id"]]),
                     "--db-size", str(args.db_size),
                     "--heldout",
                     "--sigma-f", str(args.sigma_f),
@@ -378,18 +387,35 @@ def main():
                 res = json.loads(out_j.read_text())
 
                 # Independent 52-digit Decimal CPU verification on exact GPU winner (search 920 + unseen 1,000)
-                n, a0, d0, ep, w, mjd, S, _ = load_bary_bin(inj_bin)
+                n, a0, d0, ep, w, mjd, S, inj_sha = load_bary_bin(inj_bin)
                 w_ord = np.argsort(-w, kind="stable")
                 top1k = np.sort(w_ord[:1000])
                 unseen1k = np.sort(w_ord[1000:])
                 sub = res["best_subset"]
                 excl = set(sub)
+                if (not res.get("heldout") or res.get("hstat_n") != 1000 or
+                        res.get("pool_n") != 120 or len(sub) != 80 or len(excl) != 80 or
+                        min(sub) < 0 or max(sub) >= 1000 or
+                        not set(top1k[sub]).issubset(set(w_ord[:120]))):
+                    raise ValueError(f"Invalid scoring subset for {case['case_id']}")
+                if np.shape(res.get("p_f72")) != (5, 3):
+                    raise ValueError(f"Expected five 3-limb coefficients for {case['case_id']}")
                 use920 = np.array([top1k[i] for i in range(1000) if i not in excl], dtype=np.int64)
 
                 p_gpu = res["p_vec"]
                 p_f72 = res.get("p_f72")
                 ph_920 = eval_phases_decimal(p_gpu, S[:, use920], p_f72=p_f72)
                 cpu_h920, cpu_m, _, _, _ = eval_h5(ph_920, w[use920])
+                # Never change the trigger or the original recovery classification.
+                # Compare the two periods on the scoring set before using the lower ranks.
+                ph_half = eval_phases_decimal(p_gpu, S, p_f72=p_f72, divisor=2)
+                half_920 = eval_h5(ph_half[use920], w[use920])[0]
+                preferred_divisor = (2 if half_920 > cpu_h920 else 1) if res["locked_on"] else None
+                true_920 = None
+                if case["pulsed_frac"] > 0:
+                    ph_true = eval_phases_decimal(truth["p_true"], S[:, use920])
+                    true_920 = round(eval_h5(ph_true, w[use920])[0], 6)
+                half_lower = eval_h5(ph_half[unseen1k], w[unseen1k])[0]
                 ph_unseen = eval_phases_decimal(p_gpu, S[:, unseen1k], p_f72=p_f72)
                 cpu_h_unseen, _, _, _, _ = eval_h5(ph_unseen, w[unseen1k])
 
@@ -417,6 +443,13 @@ def main():
                 rec = {
                     **case,
                     **truth,
+                    "search_seed": seeds[case["case_id"]],
+                    "best_seed": res["best_seed"],
+                    "injected_sha256": inj_sha,
+                    "true_H5_same920": true_920,
+                    "half_winner_H5_same920": round(half_920, 6),
+                    "preferred_divisor_same920": preferred_divisor,
+                    "unseen_H5_at_half_winner": round(half_lower, 4),
                     "gpu": res["gpu"],
                     "trials_max": args.trials,
                     "trials_run": res["trials_run"],
@@ -495,6 +528,12 @@ def summarize(records, args, elapsed_s):
     return {
         "benchmark": "fermi_lattice_gpu_synthetic_pulsar_injection_recovery",
         "config": {
+            "base_search_seed": args.seed,
+            "binary_sha256": args.binary_sha256,
+            "numpy_version": np.__version__,
+            "gpu_count": max(1, args.gpus),
+            "prefetch": args.prefetch,
+            "only_sweeps": args.only_sweeps,
             "trials_max": args.trials,
             "db_size": args.db_size,
             "heldout": True,
