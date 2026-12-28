@@ -15,7 +15,7 @@ Pre-registered protocol (frozen prior to execution):
   2. Primary frozen spin-ID decision rule:
        - Evaluate exact rank-aware conditional covariance-whitened T^2_odd (m = 1, 3, 5)
          on pooled1420 = scoring920 U lower_even500 at half the unwrapped 3-limb f72 timing model.
-       - Compute exact conditional sign-flip tail probability `sign_mc_p` using 262,144
+       - Estimate the conditional sign-flip tail probability `sign_mc_p` using 262,144
          deterministic Rademacher parity draws (via scripts/check_odd_spin.py).
        - Halve spin (F0_resolved = F0_rec / 2) IF AND ONLY IF sign_mc_p < 0.001.
   3. Independent confirmation on strictly untouched confirm_odd500:
@@ -25,9 +25,9 @@ Pre-registered protocol (frozen prior to execution):
        - scoring920-only T^2_odd and H_5(F0/2) > H_5(F0)
        - pooled1420 H_5(F0/2) > H_5(F0)
        - exploratory pooled1920 = scoring920 U lower1000 (labeled exploratory)
-       - Real blind timing errors (|dF0|, |dF1|, sky arcsec, unwrapped phase RMS vs truth).
+       - Real blind timing errors (|dF0|, |dF1|, sky arcsec, circular phase RMS at the true harmonic).
 
-Also includes `--matched-fpr-sim` for equal-false-halving-rate (matched-FPR) fixed-timing
+Also includes `--matched-fpr-only` for fixed-timing target-FPR
 operating-curve comparisons across backgrounds (J1639, J1814) and pulse widths (kappa = 8, 14, 25).
 """
 
@@ -207,8 +207,9 @@ def run_matched_fpr_calibration(repo: Path, n_draws: int = 16384):
     Fixed-timing matched-FPR comparison across 2 backgrounds (J1639, J1814) x 3 widths (k=8,14,25),
     comparing H5(F0/2)-H5(F0) and T^2_odd on scoring920 and pooled1420 at BOTH:
       - Nominal operating points (dH5 > 0 vs T^2_odd chi2 p < 0.001)
-      - Exact oracle matched-FPR thresholds calibrated from each condition's 16,384 single-peak null draws
-        at target FPR = 0.001 (16/16,384) and FPR = 0.002 (33/16,384).
+      - Per-cell composite thresholds targeting 0.001, the larger 99.9th percentile
+        of the two simulated nulls. The same draws supply in-sample null rates.
+        The fixed-timing 920 exclude the top 80 weights, unlike the blind trials.
     Also tests whether dH5 null quantiles are pivotal across width kappa and background strength.
     """
     out_csv = repo / "results/odd_spin_matched_fpr_sim.csv"
@@ -574,7 +575,7 @@ def main():
                             break
                 false_lock = locked and (not fundamental_match and harmonic_ratio is None)
 
-                # Evaluate exact conditional sign-flip T^2_odd across all 4 regions on locked detections
+                # Estimate conditional sign-flip tails for T^2_odd across all 4 regions on locked detections
                 odd_diag = {}
                 if locked:
                     seed_base = PRIMARY_BASE_SEED + idx * 10

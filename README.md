@@ -71,26 +71,66 @@ Using [`scripts/benchmark_paired_calibration.py`](scripts/benchmark_paired_calib
 
 **Checking a saved spin candidate.** Run `python3 scripts/check_odd_spin.py --case-id E3_prosp_2pk_nearsym_048 --draws 1048576` with NumPy and SciPy. It reports fixed-model conditional sign-flip tails for the scoring and lower-ranked samples and their exploratory union. The lower ranks cannot serve as an independent confirmation if used in the decision. Calibration assumes independent fair cycle parities under the null. The statistic tests alternating-cycle asymmetry, and a weak result can leave the physical spin unresolved.
 
-### Prospective Blind End-to-End Odd-Harmonic Spin-ID Validation (Disjoint 3-Way Split)
+### Prospective blind odd-harmonic spin identification
 
-To test the frozen `T²_odd` rule prospectively under **real blind search timing error**, multiple real backgrounds (`J1639-5146`, `J1814+3134`, `J1526-3810`, `J0131-5347`), and multiple pulse widths (`κ = 6/8, 14, 25`) *without* sacrificing independent confirmation, we pre-registered a **disjoint 3-way stratified photon partition** in [`scripts/benchmark_prospective_odd_spin.py`](scripts/benchmark_prospective_odd_spin.py) (`36` fresh blind GPU cases on `4× RTX 5090`, `305.8 s`, `FP64_OPS = 0`, `29/36` locked, `0/36` false locks, `max |GPU_f72 − CPU_52digit| = 0.000206`; full JSON in [`results/prospective_odd_spin_benchmark.json`](results/prospective_odd_spin_benchmark.json)):
+The [36-case design](scripts/benchmark_prospective_odd_spin.py) uses four background fields and several pulse widths. The [archived run](results/prospective_odd_spin_benchmark.json) on four RTX 5090s took 305.8 s. It produced 29 locks, all at the injected frequency or twice that frequency. The maximum GPU–CPU H difference was 0.000206. All 36 cases contain signals. The single-peak and symmetric controls test spin assignment, and a separate blank-field benchmark would be needed to measure the search false-alarm rate.
 
-- **Discovery (`scoring920`):** Ranks `#1..#1,000` minus the `80` lattice-excluded pool photons (standard `--heldout`, `H₅ ≥ 75`).
-- **Pre-registered primary spin-ID split (`pooled1420`):** `scoring920 ∪ lower_even500` (even-ranked lower photons `#1001, #1003, ..., #1999`). Halves spin iff exact conditional sign-flip **`sign_mc_p < 0.001`** (`262,144` Rademacher draws via `scripts/check_odd_spin.py`).
-- **Strictly untouched independent confirmation split (`confirm_odd500`):** Odd-ranked lower photons (`#1002, #1004, ..., #2000`), never seen by discovery or primary spin-ID.
+For each winning trial the 2,000 photons partition into four disjoint groups. The discovery and primary scores share 920 photons. Ranks below start at 1.
+
+- The winning trial uses 80 photons from the top 120 for candidate generation. The other 920 of the top 1,000 supply its discovery score (`H₅ ≥ 75`).
+- The primary spin test adds ranks 1001, 1003, …, 1999 to those 920. It halves the reported frequency if `sign_mc_p < 0.001` on those 1,420 photons. The Monte Carlo test uses 262,144 sign draws conditional on fixed doubled phases and weights, assuming independent fair half-cycle signs.
+- The remaining 500 photons at ranks 1002, 1004, …, 2000 enter neither decision. Their `H₅` measures periodicity. Their odd-harmonic p-value separately tests for differences between alternating pulses.
+
+Among the 29 locks the median absolute frequency error was `3.38×10⁻¹¹ Hz` and the phase RMS had median `0.0125 cycles` **after choosing the harmonic using injection truth**. Median sky error was `0.047″`. With the actual primary choices, 21 of 26 identifiable locks yielded the injected frequency. The five others stayed at twice that frequency. Including missed searches gives 21 of 32 identifiable injections. Exactly symmetric profiles are tabulated separately.
 
 ![Prospective Blind End-to-End Odd-Harmonic Spin-ID Validation](results/pulsar_prospective_odd_spin_4k.png)
 
-| Blind Arm (`36` fresh injections; median blind `\|ΔF₀\| = 3.38×10⁻¹¹ Hz`, sky `0.047"`, phase RMS `0.0125 cyc`) | Locked | `H₅ (920)` | `H₅ (1420)` | `T²_odd (920)` | **Primary `T²_odd (1420)`** |
+| Injection group | Locked | `H₅ (920)` | `H₅ (1420)` | `T²_odd (920)` | **Primary `T²_odd (1420)`** |
 |---|---:|---:|---:|---:|---:|
 | **A. Single-Peak Controls** (`4` bgs × `κ = 6, 14, 25`; `10` locked at `1×`, `1` at `2·F₀`) | `11 / 12` | `11 / 11` | `11 / 11` | `11 / 11` | **`11 / 11`** (`0/10` false halvings; `1/1` `2·F₀` rescued) |
 | **B–C1. Asymmetric / Transition Two-Pole** (`sep = 0.45, 0.47`) | `5 / 8` | `5 / 5` | `5 / 5` | `5 / 5` | **`5 / 5`** |
-| **C2. Near-Symmetric Two-Pole** (`sep = 0.48`, `52/48`, `κ = 8, 14, 25`) | `6 / 8` | `2 / 6` | `2 / 6` | `3 / 6` | **`4 / 6`** (`P_048_J1639_k14` rescued solely by pooling: `p = 0.0045 → 0.00014`) |
+| **C2. Near-Symmetric Two-Pole** (`sep = 0.48`, `52/48`, `κ = 8, 14, 25`) | `6 / 8` | `2 / 6` | `2 / 6` | `3 / 6` | **`4 / 6`** (`P_048_J1639_k14` crossed the threshold with pooling at `p = 0.0045 → 0.00014`) |
 | **D. Extreme Near-Symmetric** (`sep = 0.49`, `52/48`, `κ = 14, 25`) | `4 / 4` | `0 / 4` | `0 / 4` | `1 / 4` | **`1 / 4`** (`P_049_J1639_k25`: `p1420 < 4×10⁻⁶`, `confirm500 H₅ = 420.5`) |
 | **E. Exact-Symmetric Null Controls** (`sep = 0.50`, `50/50`) — *spurious flags* | `3 / 4` | `0 / 3` | `0 / 3` | `0 / 3` | **`0 / 3`** (`p1420 = 0.166, 0.386, 0.664`) |
-| **Total Asymmetric Two-Pole (`B–D`, `sep = 0.45..0.49`)** | **`15`** | `7 / 15` | `7 / 15` | `9 / 15` | **`10 / 15`** (all `4` sharp `0.48–0.49` `T²_odd`-only rescues confirmed at `H₅ = 212–421` on untouched `confirm_odd500`) |
+| **Total Asymmetric Two-Pole (`B–D`, `sep = 0.45..0.49`)** | **`15`** | `7 / 15` | `7 / 15` | `9 / 15` | **`10 / 15`** (4 gains and 1 loss versus pooled `H₅`) |
 
-*Composite-null equal-FPR fixed-timing calibration ([`results/odd_spin_matched_fpr_sim.csv`](results/odd_spin_matched_fpr_sim.csv), `30 × 16,384 = 491,520` draws across `J1814+3134` and `J1639-5146` at `κ = 8, 14, 25`):* Nominal `ΔH₅ > 0` is **non-pivotal** across pulse width — inflating to **`4.40%`** (`J1814`, `κ = 8`) and **`1.83%`** (`J1639`, `κ = 8`) spurious halvings on exact-symmetric `0.50` double peaks while collapsing to **`0.0%`** power on sharp `κ = 25` `0.48` profiles. Matching both rules at equal **`0.10%` composite-null FPR** (`max(q₀.₉₉₉(1pk), q₀.₉₉₉(0.50))`) requires an oracle `ΔH₅` threshold spanning **`−292.7` to `+14.0`**, yet `T²_odd (1420)` maintains a nearly pivotal threshold **`[21.9, 22.9]`** (`χ²₆(0.999) = 22.46`) and outperforms oracle-matched `ΔH₅ (1420)` in **6/6** `(background, κ)` cells at `sep = 0.48` (e.g., `96.7% vs 35.4%` on `J1814 κ = 25`; `100.0% vs 60.0%` on `J1639 κ = 25`; and `54.5% vs 2.2%` at `sep = 0.49` on `J1639 κ = 25`).
+**What the 500 reserved photons show.** On asymmetric double peaks, the pooled rules agreed on six correct spins and four unresolved doubles. The odd test alone resolved four, and `H₅` alone resolved `P_048_J1814_k8`. Counting the five missed searches gives 10/20 versus 7/20. On the four odd-only hits, the injection truth verifies the primary spin. Even harmonics let a strong doubled signal produce a high `H₅` at half the reported frequency too. None of these four reserved samples independently crossed the primary odd-test cutoff of 0.001. This comparison is diagnostic. The original protocol specified no second decision threshold.
+
+| Odd-only hit | `H₅` at injected spin, 500 | `H₅` at doubled spin, 500 | Odd p, 500 |
+|---|---:|---:|---:|
+| `P_048_J1639_k14` | 222.1 | 234.2 | 0.34968 |
+| `P_048_J1639_k25` | 408.3 | 465.9 | 0.00190 |
+| `P_048_J1814_k25` | 212.0 | 247.3 | 0.02254 |
+| `P_049_J1639_k25` | 420.5 | 503.4 | 0.06206 |
+
+**Fixed-timing simulations at a target false-halving rate of 0.10%.** The [calibration table](results/odd_spin_matched_fpr_sim.csv) covers two fields and three widths with 16,384 draws per condition. At each field and width, each statistic uses the larger empirical 99.9th percentile of the single-peak and symmetric nulls. The higher in-sample null rate is therefore 17/16,384 by construction. These experiments use known timing, omit the 80 highest weights, and apply fitted statistic thresholds. The blind experiment uses a trial-specific exclusion and a conditional Monte Carlo p-value.
+
+With a zero `ΔH₅` threshold, the symmetric null flags at 4.40% and 1.83% for `κ = 8` on J1814 and J1639 respectively. With calibrated thresholds the pooled `ΔH₅` cutoffs range from −292.7 to +14.0 and the pooled `T²_odd` cutoffs from 21.9 to 22.9. In separate alternative draws at separation 0.48, the pooled odd test wins in 6/6 cells. At `κ = 25` its recovery is 96.7% versus 35.4% on J1814 and about 100% versus 60.0% on J1639. At 0.49 on J1639 with `κ = 25` the comparison is 54.5% versus 2.2%, while on the broadest `κ = 8`, `0.49` profiles the odd-test advantage disappears (`1.9% vs 2.2%` on J1814 and `4.9% vs 5.1%` on J1639).
+
+Reproduce the saved decision counts with `python3 scripts/check_prospective_summary.py`. Regenerate the figure with `python3 scripts/plot_prospective_odd_spin_4k.py`.
+
+### Prospective 2-Stage Blind Validation: Frozen `T²_odd` + 1-DOF Directional Holdout Confirmation (`v2`)
+
+To test whether the 500 reserved photons (`confirm_odd500`) can independently confirm alternating-pulse asymmetry at higher power than the 6-DOF omnibus test, we froze a **two-stage pipeline** in [`scripts/check_directional_spin.py`](scripts/check_directional_spin.py) and [`scripts/benchmark_prospective_directional.py`](scripts/benchmark_prospective_directional.py) prior to running **`48` brand-new blind GPU injections** on `4× RTX 5090` (`228.2 s`, `FP64_OPS = 0`, `45/48` on-target locks, `0` unrelated locks, `max |GPU_f72 − CPU_52digit| = 0.000239`; full archive in [`results/prospective_directional_v2_benchmark.json`](results/prospective_directional_v2_benchmark.json)):
+
+- **Stage 1 (unchanged primary spin-ID):** Rank-aware `T²_odd` on `pooled1420` (`262,144` Rademacher draws, primary halving iff `sign_mc_p < 0.001`).
+- **Stage 2 (frozen 1-DOF directional holdout confirmation, applied blindly to every Stage-1 primary halving without peeking at truth):** Using the single frozen winning 3-limb `p_f72` timing model and shared phase origin (`divisor = 2`, before wrapping; reserved events never enter discovery, Stage 1, or timing refinement), fit `β = (X_1420ᵀ X_1420)⁺ X_1420ᵀ 1` on `pooled1420`, project `confirm_odd500` onto `v = X_500 β / ‖X_500 β‖₂`, and test `Z = ∑ v_i` one-sided via `262,144` Rademacher flips (`dir_p < 0.001` per-candidate + Holm–Bonferroni across all Stage-1 halvings), paired head-to-head against the 6-DOF omnibus `confirm_odd500` test.
+
+![Prospective 2-Stage Blind GPU Validation: T²_odd Spin-ID + 1-DOF Directional Holdout Confirmation](results/pulsar_prospective_directional_v2_4k.png)
+
+| Blind Arm (`48` fresh injections; median `\|ΔF₀\| = 3.04×10⁻¹¹ Hz` truth-harmonic / `3.85×10⁻¹¹ Hz` primary, sky `0.037"`) | No Lock | Locked Unhalved | Stage 1 `H₅ (1420)` | **Stage 1 `T²_odd (1420)`** | Stage 2 Omni `<.001` (`Holm<.05`) | **Stage 2 Dir `<.001` (`Holm<.05`)** |
+|---|---:|---:|---:|---:|---:|---:|
+| **A. 1-Peak Controls** (`4` bgs × `κ = 8, 14, 25`; `9` at `1×`, `2` at `2·F₀`) | `1` | `9` | `11 / 11` | **`11 / 11`** (`0/9` false hlv; `2/2` `2F₀` rescued) | `0 / 2` (`1`) | **`1 / 2` (`1`)** |
+| **B. Asymmetric Two-Pole** (`sep = 0.45`, `55/45`) | `1` | `0` | `3 / 3` | **`3 / 3`** | `2 / 3` (`2`) | **`3 / 3` (`3`)** |
+| **C1. Transition Two-Pole** (`sep = 0.47`, `52/48`) | `0` | `0` | `3 / 4` | **`4 / 4`** | `1 / 4` (`2`) | **`3 / 4` (`4`)** |
+| **C2. Near-Symmetric Two-Pole** (`sep = 0.48`, `52/48`, `J1639/J1814`) | `0` | `3` | `3 / 16` | **`13 / 16`** | `2 / 13` (`2`) | **`4 / 13` (`6`)** |
+| **D. Extreme Near-Symmetric** (`sep = 0.49`, `52/48`, `J1639/J1814`) | `0` | `4` | `0 / 6` | **`2 / 6`** | `0 / 2` (`0`) | **`0 / 2` (`0`)** |
+| **E. Exact-Symmetric Null Controls** (`sep = 0.50`, `50/50`) — *spurious* | `1` | `5` | `0 / 5` | **`0 / 5`** | `0 / 0` (`0`) | **`0 / 0` (`0`)** |
+| **Paired Totals** (`29` asym locks; **`24` Stage-1 primary halvings**) | **`3`** | **`21`** | `9 / 29` | **`22 / 29`** (**`13–0`** vs `H₅`) | `5 / 24` (`7`) | **`11 / 24` (`14`)** (**`6–0` / `7–0`** vs Omni) |
+
+- **Strict 4-category blind totals (`48` cases):** `3` `no_lock`, `21` `locked_unhalved` (`9` kept 1-peak fundamentals, `5` unresolved exact-`0.50` controls, `7` unresolved `0.48–0.49` doubles), `13` `primary_halved_unconfirmed` (all `13` true halvings per injection truth), and **`11` `independently_supported_spin`** (all `11` true halvings, passing both `dir_p < 0.001` and `dir_p_holm < 0.01`, vs `3/24` for omnibus at `Holm < 0.01` — **`8–0` paired gain**).
+- **Blind null controls (`14` locked non-halved: `9` single-peak `1×` + `5` exact-`0.50`):** `0/14` Stage-1 false/spurious halvings, and `0/14` exploratory `confirm_odd500` directional flags at `< 0.001` (`min dir_p = 0.0488`, `median = 0.388`). All 48 cases contain injected signals, so these counts calibrate spin identification rather than blank-sky search false-alarm rate.
+- Reproduce all v2 counts and Holm adjustments with `python3 scripts/check_prospective_v2_summary.py`, run invariant unit tests with `python3 scripts/check_directional_spin.py --self-test`, and regenerate the plate with `python3 scripts/plot_prospective_directional_v2_4k.py`.
 
 ![PSR J0534+5945 / 4FGL J0533.6+5945 Blind Gamma-Ray Discovery & Verification](results/J0533_5945_verification_4k.png)
 
