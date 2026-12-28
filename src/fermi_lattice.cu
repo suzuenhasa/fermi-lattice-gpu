@@ -44,6 +44,7 @@ static void print_usage(const char* prog) {
         "  --heldout            Evaluate unbiased H-test excluding the 80 lattice photons\n"
         "  --prefetch <int>     Parallel CPU lattice prep threads ahead of GPU (default: 4)\n"
         "  --out-json <path>    Write JSON summary record for this target run\n"
+        "  --eval-params <csv>  Score a single fixed candidate phi0,F0,F1,RA_hr,DEC_deg on GPU and exit\n"
         "  --mjd-min <float>    Minimum MJD time window (default: 0)\n"
         "  --mjd-max <float>    Maximum MJD time window (default: 1e9)\n"
         "  --verbose            Print pump-up progress per level\n",
@@ -54,6 +55,7 @@ int main(int argc, char** argv) {
     std::string input_path;
     std::string subset_file;
     std::string out_json;
+    std::string eval_params_str;
     uint64_t seed_start = 3434;
     int trials    = 1;
     int pool_size = 120;
@@ -83,6 +85,7 @@ int main(int argc, char** argv) {
         if (a == "--input")       input_path  = need("--input");
         else if (a == "--subset-file") subset_file = need("--subset-file");
         else if (a == "--out-json") out_json  = need("--out-json");
+        else if (a == "--eval-params") eval_params_str = need("--eval-params");
         else if (a == "--seed")   seed_start  = std::strtoull(need("--seed"), nullptr, 10);
         else if (a == "--trials") trials      = std::atoi(need("--trials"));
         else if (a == "--pool-size") pool_size = std::atoi(need("--pool-size"));
@@ -124,23 +127,23 @@ int main(int argc, char** argv) {
                 data.n_total, data.n_hstat, data.pool_120.size(),
                 data.alpha0_hr, data.delta0_deg, data.epoch_mjd);
 
-    // Pre-upload top-1000 H-test photon S matrix (in df64) & weights ONCE to VRAM!
+    // Pre-upload top-1000 H-test photon S matrix (in exact 72-bit pure-FP32 f72) & weights ONCE to VRAM!
     GpuSieveWorkspace ws;
     if (!ws.init(db_size, data.n_hstat)) {
         std::fprintf(stderr, "[gpu] Workspace init failed (OOM or cuBLAS error)\n");
         return 1;
     }
-    std::vector<df64>  h_S_df(static_cast<size_t>(5) * data.n_hstat);
+    std::vector<f72>   h_S_f72(static_cast<size_t>(5) * data.n_hstat);
     std::vector<float> h_w_f(data.n_hstat);
     double sum_w2 = 0.0;
     for (int i = 0; i < data.n_hstat; ++i) {
         h_w_f[i] = static_cast<float>(data.h_weights[i]);
         sum_w2 += data.h_weights[i] * data.h_weights[i];
         for (int p = 0; p < 5; ++p)
-            h_S_df[p * data.n_hstat + i] = df64_from_double(data.h_S[p * data.n_hstat + i]);
+            h_S_f72[p * data.n_hstat + i] = f72_from_double(data.h_S[p * data.n_hstat + i]);
     }
     float h_norm = static_cast<float>(2.0 / sum_w2);
-    cudaMemcpy(ws.d_S_hstat, h_S_df.data(), h_S_df.size() * sizeof(df64), cudaMemcpyHostToDevice);
+    cudaMemcpy(ws.d_S_hstat, h_S_f72.data(), h_S_f72.size() * sizeof(f72), cudaMemcpyHostToDevice);
     cudaMemcpy(ws.d_w_hstat, h_w_f.data(), h_w_f.size() * sizeof(float), cudaMemcpyHostToDevice);
 
     std::vector<int> fixed_subset;
@@ -154,6 +157,66 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::sort(fixed_subset.begin(), fixed_subset.end());
+    }
+
+    // Optional single-candidate exact GPU H-test evaluation mode (for direct high-frequency parity audits)
+    if (!eval_params_str.empty()) {
+        double ep_phi0 = 0.0, ep_f0 = 0.0, ep_f1 = 0.0, ep_ra = 0.0, ep_dec = 0.0;
+        if (std::sscanf(eval_params_str.c_str(), "%lf,%lf,%lf,%lf,%lf",
+                        &ep_phi0, &ep_f0, &ep_f1, &ep_ra, &ep_dec) != 5) {
+            std::fprintf(stderr, "[err] --eval-params expects phi0,F0,F1,RA_hr,DEC_deg\n");
+            ws.destroy();
+            return 1;
+        }
+        float h_norm_use = h_norm;
+        if (heldout && !fixed_subset.empty()) {
+            std::vector<float> w_ho = h_w_f;
+            double sw2_ho = sum_w2;
+            for (int idx : fixed_subset) {
+                double wi = data.h_weights[idx];
+                sw2_ho -= wi * wi;
+                w_ho[idx] = 0.0f;
+            }
+            h_norm_use = static_cast<float>(2.0 / std::max(1e-6, sw2_ho));
+            cudaMemcpy(ws.d_w_hstat, w_ho.data(), w_ho.size() * sizeof(float), cudaMemcpyHostToDevice);
+        }
+        double pvec[5] = {ep_phi0, ep_f0, ep_f1, ep_f0 * (ep_ra - data.alpha0_hr), ep_f0 * (ep_dec - data.delta0_deg)};
+        CandidateP c{};
+        for (int k = 0; k < 5; ++k) c.p[k] = f72_from_double(pvec[k]);
+        cudaMemcpy(ws.d_phys_cands, &c, sizeof(CandidateP), cudaMemcpyHostToDevice);
+        gpu_eval_htest_kernel<<<1, 128>>>(ws.d_phys_cands, 1, ws.d_S_hstat, ws.d_w_hstat, data.n_hstat, h_norm_use, ws.d_H_out);
+        gpu_eval_htest_detail_kernel<<<1, 128>>>(ws.d_phys_cands, ws.d_S_hstat, ws.d_w_hstat, data.n_hstat, h_norm_use, ws.d_H_detail);
+        float h_val = 0.0f;
+        HTestDetail det{};
+        cudaMemcpy(&h_val, ws.d_H_out, sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&det, ws.d_H_detail, sizeof(HTestDetail), cudaMemcpyDeviceToHost);
+        std::printf("[eval] H=%.6f (detail=%.6f, best_m=%d) | F0=%.15f | H1..H5=[%.4f, %.4f, %.4f, %.4f, %.4f]\n",
+                    h_val, det.h_max, det.best_m, ep_f0,
+                    det.h_branches[0], det.h_branches[1], det.h_branches[2], det.h_branches[3], det.h_branches[4]);
+        if (!out_json.empty()) {
+            std::ofstream jf(out_json);
+            if (jf) {
+                char buf[4096];
+                std::snprintf(
+                    buf, sizeof(buf),
+                    "{\"mode\":\"eval_params\",\"input\":\"%s\",\"gpu\":\"%s\",\"heldout\":%s,\"hstat_n\":%d,"
+                    "\"best_H\":%.6f,\"best_m\":%d,\"phi0\":%.17g,\"F0\":%.17g,\"F1\":%.17g,"
+                    "\"RA_hr\":%.17g,\"DEC_deg\":%.17g,\"epoch_mjd\":%.17g,"
+                    "\"p_vec\":[%.17g,%.17g,%.17g,%.17g,%.17g],"
+                    "\"H_branches\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
+                    "\"harmonics_re\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
+                    "\"harmonics_im\":[%.6f,%.6f,%.6f,%.6f,%.6f]}\n",
+                    input_path.c_str(), prop.name, (heldout && !fixed_subset.empty()) ? "true" : "false", data.n_hstat,
+                    h_val, det.best_m, ep_phi0, ep_f0, ep_f1, ep_ra, ep_dec, data.epoch_mjd,
+                    pvec[0], pvec[1], pvec[2], pvec[3], pvec[4],
+                    det.h_branches[0], det.h_branches[1], det.h_branches[2], det.h_branches[3], det.h_branches[4],
+                    det.re[0], det.re[1], det.re[2], det.re[3], det.re[4],
+                    det.im[0], det.im[1], det.im[2], det.im[3], det.im[4]);
+                jf << buf;
+            }
+        }
+        ws.destroy();
+        return 0;
     }
 
     SearchPriors priors;
@@ -201,8 +264,10 @@ int main(int argc, char** argv) {
     bool locked_on = false;
     uint64_t best_seed = seed_start;
     double best_p[5] = {0, 0, 0, 0, 0};
+    f72    best_p_f72[5] = {{0,0,0},{0,0,0},{0,0,0},{0,0,0},{0,0,0}};
     float best_norm = 0.0f;
     std::vector<int> best_subset;
+    HTestDetail best_detail{};
 
     for (int t = 0; t < trials; ++t) {
         uint64_t seed = seed_start + static_cast<uint64_t>(t);
@@ -230,7 +295,7 @@ int main(int argc, char** argv) {
 
         SieveRunSummary res;
         run_gpu_pump_sieve_and_htest(
-            ws, lat.R_f32, lat.U_i64, lat.UF_f64, lat.gh_radii,
+            ws, lat.R_f32, lat.U_i64, lat.UF_f72, lat.gh_radii,
             data.n_hstat, h_norm_use, l_start, l_stop,
             seed, min_f, verbose, res);
         ++trials_run;
@@ -254,7 +319,11 @@ int main(int argc, char** argv) {
             best_seed = seed;
             best_norm = res.best_norm;
             best_subset = lat.subset_idx;
-            for (int k = 0; k < 5; ++k) best_p[k] = res.best_p[k];
+            best_detail = res.best_detail;
+            for (int k = 0; k < 5; ++k) {
+                best_p[k] = res.best_p[k];
+                best_p_f72[k] = res.best_p_f72[k];
+            }
         }
         if (res.best_H >= h_thresh) {
             locked_on = true;
@@ -287,23 +356,37 @@ int main(int argc, char** argv) {
         double dec_d = (std::fabs(f0) > 1e-12) ? (data.delta0_deg + best_p[4] / f0) : data.delta0_deg;
         std::ofstream jf(out_json);
         if (jf) {
-            char buf[2048];
+            char buf[6144];
             std::snprintf(
                 buf, sizeof(buf),
                 "{\"input\":\"%s\",\"gpu\":\"%s\",\"trials_run\":%d,\"trials_max\":%d,"
                 "\"h_thresh\":%.4f,\"hstat_n\":%d,\"pool_n\":%d,\"db_size\":%d,"
                 "\"mjd_min\":%.6f,\"mjd_max\":%.6f,"
                 "\"heldout\":%s,\"sigma_f\":%.1f,\"sigma_fdot\":%.3e,\"sigma_pos\":%.4f,"
-                "\"locked_on\":%s,\"best_H\":%.4f,\"best_seed\":%llu,\"best_norm\":%.5f,"
-                "\"phi0\":%.12f,\"F0\":%.13f,\"F1\":%.6e,\"RA_hr\":%.10f,\"DEC_deg\":%.10f,"
-                "\"epoch_mjd\":%.10f,\"wall_s\":%.2f,\"avg_sieve_ms\":%.1f,\"best_subset\":[",
+                "\"locked_on\":%s,\"best_H\":%.6f,\"best_m\":%d,\"best_seed\":%llu,\"best_norm\":%.5f,"
+                "\"phi0\":%.17g,\"F0\":%.17g,\"F1\":%.17g,\"RA_hr\":%.17g,\"DEC_deg\":%.17g,"
+                "\"epoch_mjd\":%.17g,\"p_vec\":[%.17g,%.17g,%.17g,%.17g,%.17g],"
+                "\"p_f72\":[[%.17g,%.17g,%.17g],[%.17g,%.17g,%.17g],[%.17g,%.17g,%.17g],[%.17g,%.17g,%.17g],[%.17g,%.17g,%.17g]],"
+                "\"H_branches\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
+                "\"harmonics_re\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
+                "\"harmonics_im\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
+                "\"wall_s\":%.2f,\"avg_sieve_ms\":%.1f,\"best_subset\":[",
                 input_path.c_str(), prop.name, trials_run, trials,
                 h_thresh, data.n_hstat, static_cast<int>(data.pool_120.size()), db_size,
                 mjd_min, mjd_max,
                 heldout ? "true" : "false", sigma_f, sigma_fdot, sigma_pos,
-                locked_on ? "true" : "false", global_best_H, (unsigned long long)best_seed, best_norm,
+                locked_on ? "true" : "false", global_best_H, best_detail.best_m, (unsigned long long)best_seed, best_norm,
                 best_p[0], f0, best_p[2], ra_hr, dec_d,
-                data.epoch_mjd, run_wall_s,
+                data.epoch_mjd, best_p[0], best_p[1], best_p[2], best_p[3], best_p[4],
+                best_p_f72[0].hi, best_p_f72[0].mid, best_p_f72[0].lo,
+                best_p_f72[1].hi, best_p_f72[1].mid, best_p_f72[1].lo,
+                best_p_f72[2].hi, best_p_f72[2].mid, best_p_f72[2].lo,
+                best_p_f72[3].hi, best_p_f72[3].mid, best_p_f72[3].lo,
+                best_p_f72[4].hi, best_p_f72[4].mid, best_p_f72[4].lo,
+                best_detail.h_branches[0], best_detail.h_branches[1], best_detail.h_branches[2], best_detail.h_branches[3], best_detail.h_branches[4],
+                best_detail.re[0], best_detail.re[1], best_detail.re[2], best_detail.re[3], best_detail.re[4],
+                best_detail.im[0], best_detail.im[1], best_detail.im[2], best_detail.im[3], best_detail.im[4],
+                run_wall_s,
                 sum_sieve_ms / std::max(1, trials_run));
             jf << buf;
             for (size_t bi = 0; bi < best_subset.size(); ++bi) {

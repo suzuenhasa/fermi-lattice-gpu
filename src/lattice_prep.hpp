@@ -42,6 +42,7 @@ struct PreparedLattice {
     std::vector<double>  R_f64;
     std::vector<int64_t> U_i64;
     std::vector<double>  UF_f64;
+    std::vector<float>   UF_f72; // [kDim * kParams * 3]: exact 72-bit (hi, mid, lo) straight from __float128
     std::vector<double>  fit_f64;
     std::vector<double>  L_f64;
     std::vector<double>  gh_radii;

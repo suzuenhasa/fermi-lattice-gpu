@@ -668,14 +668,15 @@ struct GpuSieveWorkspace {
     DbQuantilePack* d_qpack = nullptr;
     DbQuantilePack* h_qpack_pinned = nullptr;
 
-    int64_t*    d_U = nullptr;
-    df64*       d_UF = nullptr;
-    df64*       d_S_hstat = nullptr;
-    float*      d_w_hstat = nullptr;
-    CandidateP* d_phys_cands = nullptr;
-    int*        d_n_phys = nullptr;
-    float*      d_H_out = nullptr;
-    int         n_hstat_alloc = 0;
+    int64_t*     d_U = nullptr;
+    f72*         d_UF = nullptr;
+    f72*         d_S_hstat = nullptr;
+    float*       d_w_hstat = nullptr;
+    CandidateP*  d_phys_cands = nullptr;
+    int*         d_n_phys = nullptr;
+    float*       d_H_out = nullptr;
+    HTestDetail* d_H_detail = nullptr;
+    int          n_hstat_alloc = 0;
 
     bool init(int max_db, int n_hstat) {
         M_max = max_db;
@@ -725,6 +726,7 @@ struct GpuSieveWorkspace {
         ok &= alloc(&d_phys_cands, M_max);
         ok &= alloc(&d_n_phys, 1);
         ok &= alloc(&d_H_out, M_max);
+        ok &= alloc(&d_H_detail, 1);
         return ok;
     }
 
@@ -738,7 +740,7 @@ struct GpuSieveWorkspace {
         fre(d_stage_x); fre(d_stage_y); fre(d_stage_n2); fre(d_stage_h); fre(d_n_stage);
         fre(d_qpack);
         fre(d_U); fre(d_UF); fre(d_S_hstat); fre(d_w_hstat);
-        fre(d_phys_cands); fre(d_n_phys); fre(d_H_out);
+        fre(d_phys_cands); fre(d_n_phys); fre(d_H_out); fre(d_H_detail);
     }
 };
 
@@ -753,15 +755,17 @@ struct SieveRunSummary {
     float  max_norm = 0.0f;
     float  best_H = 0.0f;
     double best_p[5] = {0};
+    f72    best_p_f72[5] = {{0,0,0},{0,0,0},{0,0,0},{0,0,0},{0,0,0}};
     float  best_norm = 0.0f;
     int    best_db_idx = -1;
+    HTestDetail best_detail{};
 };
 
 inline bool run_gpu_pump_sieve_and_htest(
     GpuSieveWorkspace& ws,
     const std::vector<float>& R_f32,
     const std::vector<int64_t>& U_i64,
-    const std::vector<double>& UF_f64,
+    const std::vector<float>& UF_f72,
     const std::vector<double>& gh_radii,
     int n_hstat, float h_norm,
     int l_start, int l_stop,
@@ -778,9 +782,11 @@ inline bool run_gpu_pump_sieve_and_htest(
 
     cudaMemcpy(ws.d_R, R_f32.data(), kSieveDim * kSieveDim * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(ws.d_U, U_i64.data(), kSieveDim * kSieveDim * sizeof(int64_t), cudaMemcpyHostToDevice);
-    std::vector<df64> h_UF(kSieveDim * 5);
-    for (int i = 0; i < kSieveDim * 5; ++i) h_UF[i] = df64_from_double(UF_f64[i]);
-    cudaMemcpy(ws.d_UF, h_UF.data(), h_UF.size() * sizeof(df64), cudaMemcpyHostToDevice);
+    std::vector<f72> h_UF(kSieveDim * 5);
+    for (int i = 0; i < kSieveDim * 5; ++i) {
+        h_UF[i] = {UF_f72[i * 3 + 0], UF_f72[i * 3 + 1], UF_f72[i * 3 + 2]};
+    }
+    cudaMemcpy(ws.d_UF, h_UF.data(), h_UF.size() * sizeof(f72), cudaMemcpyHostToDevice);
 
     auto target_db_for_dim = [&](int dim) -> int {
         double est = 3.2 * std::pow(4.0 / 3.0, 0.5 * dim);
@@ -970,11 +976,16 @@ inline bool run_gpu_pump_sieve_and_htest(
         for (int i = 1; i < h_nphys; ++i) if (h_H[i] > h_H[best_i]) best_i = i;
         CandidateP best_c{};
         cudaMemcpy(&best_c, ws.d_phys_cands + best_i, sizeof(CandidateP), cudaMemcpyDeviceToHost);
+        gpu_eval_htest_detail_kernel<<<1, 128>>>(
+            ws.d_phys_cands + best_i, ws.d_S_hstat, ws.d_w_hstat, n_hstat, h_norm, ws.d_H_detail);
+        cudaMemcpy(&out.best_detail, ws.d_H_detail, sizeof(HTestDetail), cudaMemcpyDeviceToHost);
         out.best_H      = h_H[best_i];
         out.best_norm   = std::sqrt(best_c.norm2);
         out.best_db_idx = best_c.db_idx;
-        for (int p = 0; p < 5; ++p)
-            out.best_p[p] = static_cast<double>(best_c.p[p].hi) + static_cast<double>(best_c.p[p].lo);
+        for (int p = 0; p < 5; ++p) {
+            out.best_p_f72[p] = best_c.p[p];
+            out.best_p[p] = f72_to_double(best_c.p[p]);
+        }
     }
     out.htest_ms = now_ms() - t_h0;
     return true;

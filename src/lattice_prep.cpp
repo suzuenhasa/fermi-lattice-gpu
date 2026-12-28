@@ -527,12 +527,21 @@ bool prepare_lattice_f128(
     }
 
     out.UF_f64.assign(static_cast<size_t>(n) * m, 0.0);
+    out.UF_f72.assign(static_cast<size_t>(n) * m * 3, 0.0f);
     for (int i = 0; i < n; ++i) {
         for (int p = 0; p < m; ++p) {
             __float128 sum = (__float128)0.0;
             for (int c = 0; c < n; ++c)
                 sum += static_cast<__float128>(U128[i * n + c]) * fit128[c * m + p];
-            out.UF_f64[i * m + p] = static_cast<double>(sum);
+            size_t idx = static_cast<size_t>(i * m + p);
+            out.UF_f64[idx] = static_cast<double>(sum);
+            float hi = static_cast<float>(sum);
+            __float128 r1 = sum - static_cast<__float128>(hi);
+            float mid = static_cast<float>(r1);
+            float lo = static_cast<float>(r1 - static_cast<__float128>(mid));
+            out.UF_f72[idx * 3 + 0] = hi;
+            out.UF_f72[idx * 3 + 1] = mid;
+            out.UF_f72[idx * 3 + 2] = lo;
         }
     }
 
