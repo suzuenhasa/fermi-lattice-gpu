@@ -167,8 +167,8 @@ def main():
     F2_5d = float(r5.x[4] * 1e-24)
 
     # 3b. Smooth unbinned photon-level Poisson log-likelihood (Kerr 2019 / Pletsch & Clark 2015)
-    # Resolves the discontinuous max_m H_m harmonic-branch cusp into a single smooth maximum
-    # with calibrated full-Hessian marginalized 1-sigma uncertainties.
+    # The upper envelope of continuous H branches can have cusps. The smooth
+    # template likelihood also has multiple local maxima. Fit from many starts.
     ref_F0_m, ref_F1_m, ref_ra_m, ref_dec_m = F0_best, F1_best, ra_best, dec_best
     cosd_m = math.cos(math.radians(ref_dec_m))
     with localcontext() as ctx:
@@ -196,43 +196,118 @@ def main():
             f_phi += a[k + 1] * np.exp(kap * (np.cos(2.0 * np.pi * (ph - mu)) - 1.0)) / i0e(kap)
         return -float(np.sum(np.log(np.maximum(1e-30, (1.0 - w) + w * f_phi))))
 
-    def num_hess_full(fn, z, eps=2e-4):
-        d = len(z)
-        H = np.zeros((d, d))
-        f0 = fn(z)
-        for i in range(d):
-            ei = np.zeros(d); ei[i] = eps
-            fp, fm = fn(z + ei), fn(z - ei)
-            H[i, i] = (fp - 2.0 * f0 + fm) / (eps * eps)
-            for j in range(i + 1, d):
-                ej = np.zeros(d); ej[j] = eps
-                v = (fn(z + ei + ej) - fn(z + ei - ej) - fn(z - ei + ej) + fn(z - ei - ej)) / (4.0 * eps * eps)
-                H[i, j] = H[j, i] = v
-        return H
+    # Multi-start, box-constrained optimization. Each pulse is periodic in mu.
+    # Keep the scalar evaluator above as an independent check at the best fit.
+    from scipy.special import i1e, softmax
 
     unbinned_mle = {}
     for K, t_start in ((2, [0.5, 0.5, 0.16, 2.2, 0.34, 2.2]),
                        (3, [0.5, 0.5, 0.0, 0.15, 2.5, 0.25, 2.0, 0.36, 2.5])):
-        fn = lambda z, K=K: neg_ll_vm(z, K)
-        rm = minimize(fn, np.concatenate([np.zeros(4), t_start]), method="Powell",
-                      options={"xtol": 1e-7, "ftol": 1e-8, "maxiter": 15000})
-        rm = minimize(fn, rm.x, method="BFGS", options={"gtol": 1e-5, "maxiter": 500})
-        cov = np.linalg.inv(num_hess_full(fn, rm.x, eps=2e-4))
-        sigs = np.sqrt(np.maximum(0.0, np.diag(cov)[:4]))
-        u = rm.x[:4]
-        F0_m = float(ref_F0_m + u[0] * 1e-11)
-        F1_m = float(ref_F1_m + u[1] * 1e-19)
-        ra_m_deg = float(ref_ra_m * 15.0 + u[2] / (3600.0 * cosd_m))
-        dec_m_deg = float(ref_dec_m + u[3] / 3600.0)
+        # Scaled timing coordinates, logits, phases in cycles, log concentrations.
+        weights_scale = np.array([2.5, 3., .4, .7] + [1.]*K + [.025, 1.]*K)
+        mu_idx = slice(4+K, None, 2)
+        kap_idx = slice(5+K, None, 2)
+        bounds = [(None, None)]*4 + [(-12., 12.)]*K + [(None, None), (-3., 5.5)]*K
+
+        def nll_grad(x):
+            z = weights_scale*x
+            a = softmax(np.r_[0., z[4:4+K]])
+            kap = np.exp(z[kap_idx])
+            phase = x_mle0 + z[:4] @ J_mle
+            ang = 2*np.pi*(phase[None, :] - z[mu_idx, None])
+            c = np.cos(ang)
+            y = (a[1:]/i0e(kap))[:, None]*np.exp(kap[:, None]*(c-1))
+            f = a[0] + y.sum(axis=0)
+            prob = (1-w) + w*f
+            u = w/prob
+            r = y*u[None, :]
+            dmu = (2*np.pi)*np.sin(ang)*r*kap[:, None]
+            g = np.empty_like(x)
+            g[:4] = J_mle @ dmu.sum(axis=0)
+            g[4:4+K] = a[1:]*(u @ f) - r.sum(axis=1)
+            g[mu_idx] = -dmu.sum(axis=1)
+            g[kap_idx] = -kap*((r*c).sum(axis=1) - r.sum(axis=1)*i1e(kap)/i0e(kap))
+            return -float(np.log(prob).sum()), g*weights_scale
+
+        # Randomize both the timing and the template. Varying timing alone can
+        # leave two starts in the same local optimum for the pulse template.
+        seed = 2026
+        rng = np.random.default_rng(seed)
+        starts = [np.r_[np.zeros(4), t_start]/weights_scale]
+        center = np.angle(np.dot(w, np.exp(2j*np.pi*x_mle0))) / (2*np.pi)
+        for i in range(63):
+            x = np.empty_like(weights_scale)
+            x[:4] = rng.normal(size=4)*(.8, 1.5, 3., 6.)[i % 4]
+            x[4:4+K] = rng.uniform(-2., .5, K)
+            halfwidth = .5 if i % 5 == 0 else .18
+            x[mu_idx] = (center + rng.uniform(-halfwidth, halfwidth, K))/.025
+            x[kap_idx] = rng.uniform(.5, 5.45, K)
+            starts.append(x)
+        fits = []
+        for i, start in enumerate(starts):
+            opt = minimize(nll_grad, start, method="L-BFGS-B", jac=True, bounds=bounds,
+                           options={"ftol": 1e-14, "gtol": 1e-7, "maxiter": 600,
+                                    "maxls": 40, "maxcor": 18})
+            if not (opt.success and np.isfinite(opt.fun) and np.all(np.isfinite(opt.jac))):
+                continue
+            projected = opt.jac.copy()
+            active = []
+            for j, (lo, hi) in enumerate(bounds):
+                if lo is None:
+                    continue
+                if opt.x[j] <= lo+1e-7:
+                    active.append(j)
+                    projected[j] = min(0., projected[j])
+                if opt.x[j] >= hi-1e-7:
+                    active.append(j)
+                    projected[j] = max(0., projected[j])
+            norm = float(np.max(np.abs(projected)))
+            if norm < 1e-4:
+                fits.append((float(-opt.fun), i, opt.x, active, norm))
+        if not fits:
+            raise RuntimeError(f"No converged template for K={K}")
+        value, start_id, x, active, norm = max(fits, key=lambda item: item[0])
+        z = x*weights_scale
+        if abs(value + neg_ll_vm(z, K)) > 1e-7:
+            raise RuntimeError("Vector and scalar pulse likelihoods disagree")
+
+        # Local Gaussian approximation only. Do not report symmetric errors at
+        # an active bound or silently turn a negative variance into zero.
+        step = 1e-4
+        H = np.array([(nll_grad(x+v)[1]-nll_grad(x-v)[1])/(2*step)
+                      for v in np.eye(len(x))*step])
+        H = (H+H.T)*.5
+        eigen = np.linalg.eigvalsh(H)
+        cov = None
+        if not active and eigen[0] > 1e-10*eigen[-1] and eigen[0] > 0:
+            cov = np.linalg.inv(H)*np.outer(weights_scale, weights_scale)
+        sig = [None]*4 if cov is None else (np.sqrt(np.diag(cov)[:4])*[1e-11, 1e-19, 1., 1.]).tolist()
+        a = softmax(np.r_[0., z[4:4+K]])
+        f = float(ref_F0_m + z[0]*1e-11)
+        fd = float(ref_F1_m + z[1]*1e-19)
+        ra = float(ref_ra_m*15. + z[2]/(3600.*cosd_m))
+        dec = float(ref_dec_m + z[3]/3600.)
         unbinned_mle[f"von_mises_K{K}"] = {
-            "logL": round(float(-rm.fun), 4),
-            "AIC": round(float(2 * len(rm.x) + 2 * rm.fun), 2),
-            "BIC": round(float(len(rm.x) * math.log(n) + 2 * rm.fun), 2),
+            "logL": value, "AIC": 2*len(x)-2*value, "BIC": len(x)*math.log(n)-2*value,
             "epoch_mjd": epoch_mjd,
-            "F0_hz": F0_m, "F0_1sigma_hz": float(f"{sigs[0]*1e-11:.3e}"),
-            "F1_hz_s": F1_m, "F1_1sigma_hz_s": float(f"{sigs[1]*1e-19:.3e}"),
-            "RA_deg": ra_m_deg, "RA_hms": fmt_hms(ra_m_deg / 15.0), "east_1sigma_arcsec": round(float(sigs[2]), 3),
-            "DEC_deg": dec_m_deg, "DEC_dms": fmt_dms(dec_m_deg), "north_1sigma_arcsec": round(float(sigs[3]), 3),
+            "F0_hz": f, "F0_1sigma_hz": sig[0],
+            "F1_hz_s": fd, "F1_1sigma_hz_s": sig[1],
+            "RA_deg": ra, "RA_hms": fmt_hms(ra/15.), "east_1sigma_arcsec": sig[2],
+            "DEC_deg": dec, "DEC_dms": fmt_dms(dec), "north_1sigma_arcsec": sig[3],
+            "template": {"uniform": float(a[0]), "amplitudes": a[1:].tolist(),
+                         "mu_cycles": (z[mu_idx] % 1.).tolist(), "kappa": np.exp(z[kap_idx]).tolist()},
+            "fit_parameters": z.tolist(),
+            "parameter_order": "dF0/1e-11, dF1/1e-19, east_arcsec, north_arcsec, K logits, K pairs (mu_cycles, log_kappa)",
+            "reference": "refined_4d_ephemeris",
+            "method": "best converged local fit, L-BFGS-B with analytic gradient",
+            "seed": seed, "n_starts": len(starts), "n_converged": len(fits), "best_start": start_id,
+            "converged_logL": {str(i): v for v, i, *_ in fits},
+            "max_projected_gradient_scaled": norm,
+            "active_bound_indices": active, "log_kappa_limits": [-3., 5.5],
+            "hessian_eigenvalues_scaled": eigen.tolist(),
+            "covariance": None if cov is None else cov.tolist(),
+            "uncertainty": ("local inverse Hessian with free template, conditional on weights and K"
+                            if cov is not None else "unavailable at constraints or unreliable curvature"),
         }
 
     # 4. Signed fixed-axis offsets. A change in H has no assumed sigma mapping.
