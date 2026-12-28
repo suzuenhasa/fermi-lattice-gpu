@@ -1817,7 +1817,24 @@
       }
     ]
   },
+  "primary_ephemeris": "unbinned_poisson_mle.von_mises_K2",
   "par_ephemeris": [
+    "PSRJ           J0534+5945",
+    "C 4FGL J0533.6+5945. Gamma-ray timing, K=2 von Mises likelihood.",
+    "C Likely radio association. No absolute radio phase alignment assumed.",
+    "C Photon binary SHA256 fb939da6e0762a74c2324640142dd011085e1995cb0cc39b5136808688b1bc65",
+    "RAJ            05:33:43.416851859",
+    "DECJ           +59:47:37.527111295",
+    "F0             5.2220390758930426",
+    "F1             -2.9981171961728728e-14",
+    "PEPOCH         58041.722024306844",
+    "POSEPOCH       58041.722024306844",
+    "START          54685.755309772612",
+    "FINISH         61397.688738841083",
+    "UNITS          TDB",
+    "EPHEM          DE440s"
+  ],
+  "h_test_par_ephemeris": [
     "PSRJ           J0534+5945",
     "C Likely radio association. No absolute radio phase alignment assumed.",
     "RAJ            05:33:43.4186",

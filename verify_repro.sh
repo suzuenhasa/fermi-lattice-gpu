@@ -28,8 +28,9 @@ rm -f "${TMP_JSON}"
     --sigma-f 350 --sigma-fdot 1e-14 --sigma-pos 0.06 --h-thresh 75 \
     --out-json "${TMP_JSON}"
 
-echo "=== 5. GTI Unit Tests (per-file FT1 GTI, nested intervals, FT2 intersection) ==="
+echo "=== 5. GTI Unit Tests & Primary K=2 PAR Refold Check ==="
 python3 scripts/test_fermi_gti.py -v
+python3 scripts/check_j0534_par.py --par results/J0534_K2_gamma.par
 
 echo "=== 6. Assert Scientific Recovery Tolerances, Metadata & Exact CPU-vs-GPU Held-Out H Parity ==="
 python3 - "${TMP_JSON}" <<'PY'

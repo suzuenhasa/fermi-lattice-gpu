@@ -6,7 +6,8 @@ and 4K diagnostic plate generator for 4FGL J0533.6+5945 (likely FAST PSR J0534+5
 Reads results/J0533+5945_bary.bin and results/prime51_results.jsonl directly (pure NumPy + SciPy +
 Matplotlib; no PINT or FT1/FT2 files required) and writes:
   - results/J0533+5945_timing_fit.json
-  - results/J0533_5945_verification_4k.png
+  - results/J0533_5945_verification_4k.png (H-test diagnostics)
+  - optional --out-par FILE (primary K=2 gamma-ray timing solution)
 """
 import argparse
 import hashlib
@@ -85,13 +86,51 @@ def fmt_dms(dec_deg):
     return f"{sgn}{d:02d}:{m:02d}:{s:06.3f}"
 
 
+def par_angle(value, *, ra):
+    """Round once, before splitting into fields, to carry 60 s and wrap 24 h."""
+    unit = 10**9
+    ticks = round(abs(value) * 3600 * unit)
+    if ra:
+        ticks = round((value % 24.) * 3600 * unit) % (24 * 3600 * unit)
+    sign = "" if ra else ("-" if math.copysign(1., value) < 0 else "+")
+    a, tail = divmod(ticks, 3600 * unit)
+    m, tail = divmod(tail, 60 * unit)
+    s, frac = divmod(tail, unit)
+    return f"{sign}{a:02d}:{m:02d}:{s:02d}.{frac:09d}"
+
+
+def primary_par_lines(k2, start, finish, binary_sha256):
+    """Use the fitted numerical values, never the rounded display strings."""
+    return [
+        "PSRJ           J0534+5945",
+        "C 4FGL J0533.6+5945. Gamma-ray timing, K=2 von Mises likelihood.",
+        "C Likely radio association. No absolute radio phase alignment assumed.",
+        f"C Photon binary SHA256 {binary_sha256}",
+        f"RAJ            {par_angle(k2['RA_deg'] / 15., ra=True)}",
+        f"DECJ           {par_angle(k2['DEC_deg'], ra=False)}",
+        f"F0             {k2['F0_hz']:.17g}",
+        f"F1             {k2['F1_hz_s']:.17g}",
+        f"PEPOCH         {k2['epoch_mjd']:.17g}",
+        f"POSEPOCH       {k2['epoch_mjd']:.17g}",
+        f"START          {start:.17g}",
+        f"FINISH         {finish:.17g}",
+        "UNITS          TDB",
+        "EPHEM          DE440s",
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", default="results/J0533+5945_bary.bin")
     ap.add_argument("--survey", default="results/prime51_results.jsonl")
     ap.add_argument("--out-json", default="results/J0533+5945_timing_fit.json")
     ap.add_argument("--out-png", default="results/J0533_5945_verification_4k.png")
+    ap.add_argument("--out-par", help="Also write the primary K=2 gamma-ray ephemeris to FILE", metavar="FILE")
     args = ap.parse_args()
+    if args.out_par is not None:
+        other_paths = [args.bin, args.survey, args.out_json, args.out_png]
+        if os.path.realpath(args.out_par) in {os.path.realpath(p) for p in other_paths}:
+            ap.error("--out-par must be distinct from the inputs, JSON and PNG outputs")
 
     n, ra0_hr, dec0_deg, epoch_mjd, w, mjd, S = load_bary_bin(args.bin)
     survey_rows = [json.loads(l) for l in open(args.survey) if l.strip()]
@@ -379,7 +418,12 @@ def main():
     Bs_G = 3.2e19 * math.sqrt(P0_s * Pdot)
     Edot = 4.0 * math.pi ** 2 * 1e45 * F0_best * abs(F1_best)
 
-    par_lines = [
+    # The H-test maximum anchors the likelihood calculation and its own
+    # diagnostics. The primary timing product follows the README's K=2 choice.
+    primary_key = "von_mises_K2"
+    primary = unbinned_mle[primary_key]
+    par_lines = primary_par_lines(primary, mjd.min(), mjd.max(), binary_sha256)
+    h_test_par_lines = [
         "PSRJ           J0534+5945",
         "C Likely radio association. No absolute radio phase alignment assumed.",
         f"RAJ            {fmt_hms(ra_best)}",
@@ -449,14 +493,22 @@ def main():
             "quarters": quarters, "halves": halves,
             "harmonics": harmonics, "roemer_offsets": roemer_offsets,
         },
+        "primary_ephemeris": f"unbinned_poisson_mle.{primary_key}",
         "par_ephemeris": par_lines,
+        "h_test_par_ephemeris": h_test_par_lines,
     }
     os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
     with open(args.out_json, "w") as f:
         json.dump(fit_out, f, indent=2)
     print(f"[saved] {args.out_json}")
-    print(f"  4FGL J0533.6+5945 | F0={F0_best:.13f} Hz | F1={F1_best:+.6e} Hz/s | RA={fmt_hms(ra_best)} DEC={fmt_dms(dec_best)}")
-    print(f"  H({n})={H_best:.2f} (M={M_best}) | Unweighted H({n})={H_unw2k:.2f} | Lower ranks 1001–{n} H={H_unseen_strict:.2f}")
+    if args.out_par is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_par)), exist_ok=True)
+        with open(args.out_par, "w", encoding="ascii", newline="\n") as f:
+            f.write("\n".join(par_lines) + "\n")
+        print(f"[saved] {args.out_par}")
+    print(f"  4FGL J0533.6+5945 | Primary K=2 | F0={primary['F0_hz']:.17g} Hz | "
+          f"F1={primary['F1_hz_s']:+.16e} Hz/s | RA={primary['RA_hms']} DEC={primary['DEC_dms']}")
+    print(f"  H-test diagnostics | H({n})={H_best:.2f} (M={M_best}) | Unweighted H({n})={H_unw2k:.2f} | Lower ranks 1001–{n} H={H_unseen_strict:.2f}")
 
     # ========================================================================
     # 4K 4-Panel Verification & Discovery Plate
@@ -480,7 +532,7 @@ def main():
     )
     fig.text(
         0.5, 0.927,
-        f"P0 = {P0_s*1000:.6f} ms (F0 = {F0_best:.10f} Hz)  |  F1 = {F1_best:+.3e} Hz/s  |  "
+        f"H-test fit  |  P0 = {P0_s*1000:.6f} ms (F0 = {F0_best:.10f} Hz)  |  F1 = {F1_best:+.3e} Hz/s  |  "
         f"RA = {fmt_hms(ra_best)}, DEC = {fmt_dms(dec_best)}  |  "
         f"H({n}) = {H_best:.1f}  |  τc = {tau_myr:.2f} Myr, Edot = {Edot:.1e} erg/s",
         ha="center", fontsize=9.8, color="#94A3B8"
