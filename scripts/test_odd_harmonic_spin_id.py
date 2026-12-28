@@ -7,8 +7,10 @@ Under H0 (true fundamental at f_lock, or exact 50/50 sep=0.50 symmetry at f_lock
 each photon's half-frequency phase flips independently by +0.5 cycle with probability 1/2,
 multiplying every odd harmonic vector g_i = [cos(2pi m phi_i), sin(2pi m phi_i)] (m=1,3,5)
 by a Rademacher sign (-1)^b_i. Because g_i g_i^T is strictly invariant under phi_i -> phi_i + 0.5,
-the conditional covariance Sigma = sum_i w_i^2 g_i g_i^T is exact for ANY pulse shape, making
-T2_odd = s^T Sigma^{-1} s asymptotically chi^2_6 with zero overdispersion!
+the conditional covariance Sigma = sum_i w_i^2 g_i g_i^T is exact under this fair-sign model.
+With full rank and no dominant photon, chi^2_6 is an asymptotic reference for the
+quadratic form. See check_odd_spin.py for conditional sign randomization.
+The simulation compares fixed frequencies and does not include search selection.
 """
 
 import csv
@@ -52,7 +54,7 @@ def batch_eval(p: np.ndarray, w: np.ndarray):
     dH5 = H5(b[:, :5]) - H5(b[:, 1::2])
     z_odd3 = b[:, 0] + b[:, 2] + b[:, 4]
 
-    # Exact conditional covariance-whitened T2_odd (m = 1, 3, 5 -> exact chi^2_6)
+    # Exact conditional covariance-whitened T2_odd (m = 1, 3, 5 with asymptotic chi^2_6 tails)
     cols = []
     for m in (1, 3, 5):
         ang = (2.0 * np.pi * m) * p
