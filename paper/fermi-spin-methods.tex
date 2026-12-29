@@ -1,0 +1,266 @@
+\documentclass[10.5pt,letterpaper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,amsmath,amssymb,booktabs,graphicx,xcolor,fancyhdr,microtype}
+\usepackage[margin=0.82in,top=0.88in,bottom=0.82in,headheight=15pt,headsep=15pt,footskip=24pt]{geometry}
+\definecolor{ink}{HTML}{152E49}
+\definecolor{sea}{HTML}{006F68}
+\definecolor{slate}{HTML}{425973}
+\usepackage[colorlinks=true,urlcolor=sea,linkcolor=sea,pdftitle={Identifying the spin behind a double-peaked gamma-ray signal},pdfauthor={suzuenhasa}]{hyperref}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\sffamily\bfseries\footnotesize\color{sea} GAMMA-RAY PULSARS \quad / \quad METHODS}
+\fancyhead[R]{\sffamily\footnotesize\color{slate} suzuenhasa \quad \textbar \quad 28 DEC 2026}
+\fancyfoot[L]{\sffamily\footnotesize\color{slate}Fermi-LAT injection \& stress-test study \quad / \quad pre-reg b977224}
+\fancyfoot[R]{\sffamily\small\color{sea}\bfseries \thepage}
+\renewcommand{\headrulewidth}{.45pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4.5pt}
+\renewcommand{\arraystretch}{1.14}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+\setlength{\abovedisplayshortskip}{4pt}
+\setlength{\belowdisplayshortskip}{4pt}
+\newcommand{\ttl}[1]{\par\vspace{8pt}{\Large\bfseries\sffamily\color{ink}#1\par}\nobreak\vspace{2pt}}
+\newcommand{\sub}[1]{\par\vspace{5pt}{\sffamily\bfseries\color{sea}#1}\par\nobreak\vspace{1pt}}
+\newcommand{\captext}[1]{{\small\color{slate}#1\par}}
+\newcommand{\one}{\mathbf{1}}
+\newcommand{\odd}{T^2_{\mathrm{odd}}}
+\newcommand{\refitem}[3]{\par\noindent\hangindent=1.9em\makebox[1.9em][l]{[#1]}\href{#2}{#3}}
+\begin{document}
+\raggedbottom
+{\sffamily\fontsize{21}{24}\selectfont\bfseries\color{ink}Identifying the spin behind a\\double-peaked gamma-ray signal\par}
+{\large\color{sea}Odd harmonics, directional holdout confirmation, and symmetry stress tests\par}
+\vspace{2pt}
+{\small\sffamily\color{slate}\textbf{suzuenhasa} \quad (\href{mailto:suzu@enhasa.co}{suzu@enhasa.co}) \quad $\cdot$ \quad \href{https://github.com/suzuenhasa/fermi-lattice-gpu}{github.com/suzuenhasa/fermi-lattice-gpu}\par}
+\vspace{3pt}
+
+\textbf{Abstract.} A blind periodicity search on a double-peaked gamma-ray pulsar frequently locks onto twice the true spin frequency ($R=2F$). We formulate and validate a two-stage conditional randomization protocol that first tests whether the two halves of a candidate rotation differ using rank-aware odd harmonics ($\odd$, $m\in\{1,3,5\}$) and then confirms whether that specific contrast repeats in strictly reserved, weight-rank-interleaved photons via a one-degree-of-freedom directional projection ($Z$). Across two blind GPU injection cohorts totaling 144 cases on 10 real Fermi-LAT backgrounds---an initial 48-case cohort on four fields (v2) and a git-pre-registered 96-case validation cohort on six unseen GTI-clean fields including blank-sky controls, moderate pulsed fractions, and unequal-width half-cycle profiles (v3; commit \texttt{b977224})---63 asymmetric double-peaked injections locked at $2F$. Comparing five-harmonic weighted $H_5$ scores recovered 17/63 fundamentals (27.0\%), failing identically even at exact timing; conditionally calibrated matched-bandwidth $D=H_{10}(R/2)-H_5(R)$ recovered 35/63 (55.6\%); and $\odd$ recovered 39/63 (61.9\%) with 0/42 false halvings on locked null controls (versus 3/28 live blind-search false halvings for uncalibrated $D>0$ in v3). Across 43 Stage-1 selections advancing to the 500-photon reserve, directional confirmation supported 16/43 halvings at $p<0.001$ (16/43 at Holm $<0.01$) against 8/43 (5/43 at Holm $<0.01$) for the six-degree-of-freedom omnibus test---an 8--0 paired gain at $p<0.001$ and 11--0 at Holm $<0.01$ with zero losses. Companion stress tests over 24,012 exact nulls confirm Stage-1 calibration ($\odd$: $7.50\times10^{-4}$; calibrated $D$: $8.33\times10^{-4}$ at $\alpha=10^{-3}$), zero joint false confirmations (0/24,012), and post-selection Stage-2 calibration (58/1,145 at $p\le0.05$). Deliberate symmetry-breaking tests bound safe operation against coherent half-spin exposure modulation ($\varepsilon\le0.05$, far below Fermi-LAT's 53.4-day precession peak but consistent with white noise across 1--500~Hz), same-parity event pairs, and timing drift, where rank-interleaved reserves outperform chronological splits by $5.5\times$ under a 0.10-cycle drift.
+
+\ttl{1 \quad Why a strong periodicity can favor the wrong spin}
+Blind gamma-ray pulsar searches routinely detect a second harmonic [1,2]. Refolding at half the reported frequency is standard practice [2], but comparing truncated five-harmonic $H$-test scores can fail systematically even without timing error. For phases $\phi_i$ in cycles and photon weights $w_i$, the weighted five-harmonic statistic [3] is
+\[
+ H_5(\phi)=\max_{1\le m\le5}
+ \left\{\frac{2}{\sum_i w_i^2}\sum_{j=1}^m
+ \left|\sum_i w_i e^{2\pi\mathrm{i} j\phi_i}\right|^2 -4(m-1)\right\}.
+\]
+At true spin $F$, $H_5$ accesses physical harmonics $1\text{--}5$. At $2F$ it accesses even harmonics $2,4,6,8,10$ in units of $F$. When two pulses are narrow and separated by nearly half a rotation, harmonics $6,8,10$ carry substantial coherent power that $H_5(F)$ omits.
+
+For two von Mises peaks with concentrations $\kappa_1,\kappa_2$, mixture weights $a$ and $1-a$, and phase separation $\delta$, the $j$th Fourier coefficient is $c_j=a\,r_j(\kappa_1)+(1-a)\,r_j(\kappa_2)e^{-2\pi\mathrm{i}j\delta}$ where $r_j(\kappa)=I_j(\kappa)/I_0(\kappa)$ is the modified Bessel ratio. When $\kappa_1=\kappa_2=\kappa$, this simplifies to $|c_j|^2=r_j(\kappa)^2[1-4a(1-a)\sin^2(\pi j\delta)]$. Even at exact half-cycle spacing ($\delta=0.50$, $a=0.50$), unequal widths ($\kappa_1\neq\kappa_2$) generate nonzero odd harmonics $c_{2k-1}=\tfrac{1}{2}[r_{2k-1}(\kappa_1)-r_{2k-1}(\kappa_2)]$:
+
+\noindent\begin{minipage}{\linewidth}
+\vspace{2pt}
+\begin{center}
+\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+Profile & $(\kappa_1,\kappa_2)$ & Power at $F$ & Power at $2F$ & Ratio $2F/F$ & Odd power ($1,3,5$)\\
+\midrule
+$\delta=0.48,\;a=0.52$ & $(8,8)$   & 0.7140 & 0.7035 & 0.985 & 0.0199\\
+$\delta=0.48,\;a=0.52$ & $(14,14)$ & 1.0605 & 1.0918 & 1.030 & 0.0395\\
+$\delta=0.48,\;a=0.52$ & $(25,25)$ & 1.3907 & 1.5946 & 1.147 & 0.0658\\
+$\delta=0.50,\;a=0.50$ & $(10,25)$ & 1.1223 & 1.2173 & 1.085 & 0.0375\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\captext{\textbf{Table 1.} Ideal high-count Fourier power sums $\sum|c_j|^2$ over the five harmonics accessible to $H_5(F)$ and $H_5(2F)$, and over odd harmonics $1,3,5$. For sharp near-symmetric ($\kappa=25$) and unequal-width half-cycle profiles, $H_5(2F)$ exceeds $H_5(F)$ asymptotically despite nonzero odd-harmonic asymmetry.}
+\end{minipage}
+
+\ttl{2 \quad Testing whether the two halves differ}
+Let $\Psi_i$ be the unwrapped candidate phase at reported frequency $R$. Evaluate $\phi_i=(\Psi_i/2)\bmod 1$ using a single frozen timing model and shared phase origin. Reducing $\Psi_i\bmod 1$ before dividing destroys the cycle parity that distinguishes alternating pulses. The half-cycle symmetry null states that $\phi$ and $\phi+\tfrac{1}{2}$ are equally likely conditional on the doubled phase $(2\phi)\bmod 1$ and the weights. Under exact symmetry, no pulse-profile statistic can distinguish the two halves of a rotation.
+
+\sub{Stage 1 \quad Select a frequency to test}
+For $j\in\{1,3,5\}$, form the six-column row $x_i=[w_i\cos(2\pi j\phi_i),\;w_i\sin(2\pi j\phi_i)]$. Every entry negates simultaneously under $\phi_i\mapsto\phi_i+\tfrac{1}{2}$. Stacking the training rows into $X$ defines the covariance-whitened odd-harmonic statistic and least-squares template
+\[
+ \odd=\one^\top X(X^\top X)^+X^\top\one
+      =\|Q^\top\one\|_2^2,\qquad
+ \widehat{\beta}=(X^\top X)^+X^\top\one,
+\]
+where $+$ denotes the Moore--Penrose inverse and $Q$ is a rank-revealing orthonormal basis for the column space of $X$ (all replayed blind matrices had rank six). A conditional sign-flip tail probability below $\alpha_1=0.001$ on the 1,420 training photons selects the half-frequency $R/2$ for independent confirmation.
+
+As a matched-bandwidth comparator, we also evaluate the ten-harmonic contrast
+\[
+ D = H_{10}(R/2) - H_5(R),
+\]
+so that both sides span physical frequency $5R$. Because $D>0$ has no guaranteed null size, we calibrate $D$ conditionally by holding all five even harmonics ($2,4,6,8,10$) fixed and flipping whole rows of odd harmonics ($1,3,5,7,9$), recomputing the maximizing $H_{10}$ branch on every draw. We also log the ten-component $\odd{}_{,10}$ statistic ($m\in\{1,3,5,7,9\}$) as a secondary reference.
+
+\sub{Stage 2 \quad Predict the specific contrast on reserved photons}
+Freeze the winning timing model, phase origin, photon weights, harmonic set, and training vector $\widehat{\beta}$. On the strictly disjoint reserved matrix $X_h$, project onto the learned contrast:
+\[
+  v=\frac{X_h\widehat{\beta}}{\|X_h\widehat{\beta}\|_2},
+  \qquad Z=\one^\top v .
+\]
+A large positive $Z$ indicates that the reserved photons reproduce the exact alternating-pulse pattern learned in Stage~1; reversing the sign after seeing $Z$ would invalidate the one-sided test. For a paired comparison on the identical reserve, we recompute six-degree-of-freedom $\odd$ using $X_h$ alone. Learning a low-dimensional projection on one split and testing it on an independent split parallels high-dimensional projection tests [4].
+
+\sub{Conditional Rademacher calibration and photon partitioning}
+Given the training split, selection event, reserved weights, and doubled phases, assume that under the null the reserved half-cycle labels are independent fair Rademacher signs $s_i\in\{-1,+1\}$. Both $\|X_h\widehat{\beta}\|_2$ and $X_h^\top X_h$ are invariant to row sign flips, so the observed labeling and $B$ independent random sign vectors are exchangeable conditional on the unsigned rows. Using the add-one estimator [5]
+\[
+ \widehat p=\frac{1+\#\{b:S_b\ge S_{\rm obs}\}}{B+1}
+\]
+provides exact or conservative finite-sample discrete validity without chi-square asymptotics ($B=262{,}144$ in v2; $B=1{,}048{,}576$ in v3).
+
+For every 2,000-photon target ranked by decreasing weight $w_i$, each lattice trial excludes 80 of the top 120 photons to propose timing candidates and scores the remaining 920 of the top 1,000 (\texttt{scoring920}; lock criterion $H_5\ge75$ within 300 trials). The lower 1,000 photons are partitioned a priori by alternating weight rank into \texttt{lower\_even500} (1-based ranks $1001,1003,\ldots,1999$) and \texttt{confirm\_odd500} ($1002,1004,\ldots,2000$). Stage~1 trains on \texttt{pooled1420} $=$ \texttt{scoring920} $\cup$ \texttt{lower\_even500}. The reserve \texttt{confirm\_odd500} never enters blind search, Stage~1 selection, or timing refinement. Crucially, rank-interleaving matches the temporal coverage of the training set across the 18.4-year mission span (Section~5).
+
+\ttl{3 \quad Initial blind GPU cohort on four fields (v2)}
+The frozen v2 cohort generated 48 synthetic pulsars on four real Fermi-LAT weighted event lists: J1639$-$5146, J1814$+$3134, J1526$-$3810, and J0131$-$5347. Spins were drawn uniformly over 42--318~Hz, $\log_{10}(|\dot F|/\mathrm{Hz\,s^{-1}})\in[-15.5,-14.2]$ ($\dot F<0$), sky offsets in $0.6'\text{--}2.3'$, pulsed fractions $f_p\in[0.90,0.98]$, and peak concentrations $\kappa\in\{8,14,25\}$. The blind GPU lattice search used three-limb 72-bit phase arithmetic (\texttt{FP64\_OPS = 0}) with prior scales 350~Hz, $10^{-14}\,\mathrm{Hz\,s^{-1}}$, and $0.06^\circ$.
+
+\noindent\begin{minipage}{\linewidth}
+\vspace{2pt}
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrr@{}}
+\toprule
+v2 Shape & Injected & Locked & $H_5$ halves & Cal.\,$D$ & Stage 1 $\odd$ & Omnibus & Directional\\
+\midrule
+Single peak      & 12 & 11 &  2 &  2 &  2 & 0 &  1\\
+0.45 \ (55/45)   &  4 &  3 &  3 &  3 &  3 & 2 &  3\\
+0.47 \ (52/48)   &  4 &  4 &  3 &  4 &  4 & 1 &  3\\
+0.48 \ (52/48)   & 16 & 16 &  3 & 11 & 13 & 2 &  4\\
+0.49 \ (52/48)   &  6 &  6 &  0 &  2 &  2 & 0 &  0\\
+0.50 \ (50/50)   &  6 &  5 &  0 &  0 &  0 & -- & --\\
+\midrule
+All v2 shapes    & 48 & 45 & 11 & 22 & 24 & 5 & 11\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\captext{\textbf{Table 2.} Frozen v2 recovery and Stage-2 confirmation counts ($B=262{,}144$, $p<0.001$). Omnibus and Directional share the 24-case Stage-1 $\odd$ denominator. Nine single peaks locked directly at $F$; two locked at $2F$. Calibrated $D$ counts are post hoc on v2 and pre-registered on v3 (Section~4).}
+\end{minipage}
+
+All 29 locked asymmetric doubles arrived at $2F$. Stage~1 $\odd$ recovered 22/29 fundamentals versus 9/29 for $H_5(R/2)>H_5(R)$ (13--0 paired gain) with 0/14 false halvings across the nine direct single-peak locks and five exact-0.50 controls. Replacing blind timing with exact injected timing changed zero of the 29 $H_5$ decisions: all six sharp $\delta=0.48,\kappa=25$ profiles still favored $2F$ by $H_5(2F)-H_5(F)\in[147.0,474.0]$, confirming Table~1's harmonic-truncation mechanism.
+
+In post-hoc comparison on the same 1,420 photons, uncalibrated $D>0$ favored halving on all 29/29 asymmetric locks and 0/14 observed controls, yet fair-sign simulations on those 14 control designs revealed spurious $D>0$ rates of 5.46\%--11.73\% (median 8.29\%). Once conditionally calibrated at $p_D<0.001$, $D$ recovered 20/29 versus 22/29 for $\odd$ (19 shared, three $\odd$-only, one $D$-only). One $\odd$-only case (\texttt{D2\_049\_J1814\_k25\_r1}, frozen $\widehat p=258/262{,}145=0.0009842$) moved to $\widehat p=0.0010189$ (95\% CI $[0.0010135,0.0010243]$) under a separate 134,217,728-draw check; neither holdout test supported it.
+
+\noindent\begin{minipage}{\linewidth}
+\vspace{3pt}
+\begin{center}
+\includegraphics[width=0.97\linewidth]{figs/spin-pairs.pdf}
+\end{center}
+\vspace{-4pt}
+\captext{\textbf{Figure 1.} Paired Stage-2 holdout probabilities ($B=262{,}144$) for all 24 v2 Stage-1 selections. Shading marks $p<0.001$. Five cases passed both tests, six passed only Directional, zero passed only Omnibus, and 13 passed neither. Fresh 4,194,304-draw replays preserved all 11 Directional and five Omnibus calls.}
+\vspace{2pt}
+\end{minipage}
+
+On the 24-case v2 confirmation family, Holm--Bonferroni [6] family-wise correction yielded 14 Directional versus 7 Omnibus confirmations at level 0.05, and 11 versus 3 at level 0.01 (every raw $p<0.001$ directional call also passed Holm at 0.01). All four confirmed $\delta=0.48$ cases occurred on the brightest v2 field, J1639$-$5146, leaving unseen-field generalization, lower pulsed fractions, and calibrated $D$ versus $\odd$ head-to-head ranking open to prospective testing.
+
+\ttl{4 \quad Pre-registered validation on six unseen fields (v3)}
+To resolve the scope limits of v2 without background reuse or post-hoc tuning, we froze a 96-case validation protocol (commit \texttt{b977224}, pushed \texttt{2026-12-28T23:31:15Z} prior to GPU execution) across six completely unseen GTI-clean Fermi-LAT fields spanning a $20\times$ range in reserved weight power: J1823$-$1340 ($b=-0.11^\circ$, $\sum w^2_{\mathrm{conf}}=255.7$), J0854$-$4504 ($-0.03^\circ$, 136.0), J0039$+$6257 ($+0.12^\circ$, 89.5), J1317$-$6315 ($-0.54^\circ$, 79.2), J1329$-$6109 ($+1.37^\circ$, 41.7), and J2117$+$3728 ($-8.29^\circ$, 12.6).
+
+Five design upgrades targeted v2's gaps directly: (i)~six blank unmodified real-sky fields ($f_p=0$) to test end-to-end false locks; (ii)~36 locked-control injections (18 single peaks + 18 exact-0.50 doubles); (iii)~moderate pulsed fractions on bright fields ($f_p=0.72\text{--}0.88$, vs.\ $0.90\text{--}0.98$ in v2); (iv)~six unequal-width exact-half-cycle doubles ($\delta=0.50$, $a=0.50$, $\kappa_1=10,\kappa_2=25$); and (v)~co-primary pre-registration of Stage-1 $\odd$ and calibrated $D$ with fixed $B=1{,}048{,}576$ Rademacher draws everywhere (standard error $3.1\times10^{-5}$ at $p=0.001$, eliminating boundary ambiguity without optional stopping).
+
+\noindent\begin{minipage}{\linewidth}
+\vspace{2pt}
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrrrrr@{}}
+\toprule
+v3 Arm & $N$ & Lck & $2F$ & $H_5$ & $D{>}0$ & $\odd$ & Cal.\,$D$ & Dir & Omn & \multicolumn{2}{c}{Holm\,(D/O)}\\
+\cmidrule(l){11-12}
+ & & & & & & & & {\scriptsize($10^{-3}$)} & {\scriptsize($10^{-3}$)} & {\scriptsize$0.01$} & {\scriptsize$0.05$}\\
+\midrule
+U0 Blank ($f_p=0$)     &  6 &  0 &  0 & 0 &  0 &  0 &  0 & 0 & 0 & 0/0 & 0/0\\
+U1 Single peak         & 18 & 18 &  2 & 2 &  3 &  2 &  2 & 2 & 1 & 2/1 & 2/2\\
+U2 Exact 0.50 (50/50)  & 18 & 12 & 12 & 0 &  2 &  0 &  0 & 0 & 0 & 0/0 & 0/0\\
+\midrule
+U3 Asym 0.46 (53/47)   & 12 &  4 &  4 & 4 &  4 &  4 &  4 & 1 & 0 & 1/0 & 2/1\\
+U4 Near 0.48 (52/48)   & 24 & 13 & 13 & 2 & 13 & 10 &  7 & 1 & 1 & 1/0 & 1/1\\
+U5 Extr 0.49 (52/48)   & 12 & 11 & 11 & 1 &  6 &  0 &  1 & 0 & 0 & 0/0 & 0/0\\
+U6 Width 0.50 (10/25)  &  6 &  6 &  6 & 1 &  5 &  3 &  3 & 1 & 1 & 1/1 & 1/1\\
+\midrule
+All v3 cases           & 96 & 64 & 48 & 10 & 33 & 19 & 17 & 5 & 3 & 5/2 & 6/5\\
+Asym U3--U6 only       & 54 & 34 & 34 &  8 & 28 & 17 & 15 & 3 & 2 & 3/1 & 4/3\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\captext{\textbf{Table 3.} Pre-registered v3 unseen-background results ($B=1{,}048{,}576$, 96/96 SHA-256 verified). Dir, Omn, and Holm columns use the 19-case $\odd$-selected Stage-2 family. Under the 17-case calibrated-$D$ family, Stage-2 counts are identical at raw $p<0.001$ (5 Dir vs.\ 3 Omn) and Holm $<0.05$ (6 vs.\ 5), and 5 vs.\ 3 at Holm $<0.01$.}
+\end{minipage}
+
+\sub{End-to-end vs.\ selection-conditional findings on unseen fields}
+All six blank fields produced zero locks (0/6), and all 96 runs had zero unrelated false locks and zero unphysical sky coordinates on locked candidates (one subthreshold miss, \texttt{V3\_048\_J0039\_k8\_r1} at $H_5=39.2$, triggered our $|\delta|>90^\circ$ coordinate guard). On the 28 locked null controls (16 direct $1F$ single peaks plus 12 exact-0.50 doubles), both $\odd$ and calibrated $D$ recorded \textbf{0/28 false halvings} (median $p=0.527$ and $0.579$; median unconditional directional $p=0.497$). By contrast, uncalibrated $D>0$ produced \textbf{3/28 (10.7\%) live blind-search false halvings} (\texttt{V3\_1pk\_J0039\_k14}, \texttt{V3\_050\_J0039\_k25}, \texttt{V3\_050\_J1317\_k25}), validating the Section~3 warning directly on blind GPU outputs.
+
+Lowering $f_p$ to $0.72\text{--}0.88$ exposed an informative search-stage bottleneck: 34/54 asymmetric injections locked end-to-end, with more search misses at $\delta=0.46$ (4/12 locked) and $\delta=0.48$ (13/24) than at $\delta=0.49$ (11/12) or $\delta=0.50$ width-asymmetric (6/6). At $2F$, two peaks separated by $\delta=0.46$ land 0.08~cycles apart in doubled phase, inflating the true $2F$ lattice norm (median estimated $\|v_{2F}\|=1.22\text{--}1.32$ on misses vs.\ $1.08\text{--}1.13$ on locks). Reporting end-to-end rates alongside lock-conditional rates keeps this search-stage attrition transparent.
+
+\sub{Pre-registered Stage-1 and Stage-2 head-to-head}
+Among the 34 unseen asymmetric locks (all at $2F$), $\odd$ recovered 17/34 (50.0\%; 31.5\% end-to-end of 54) and $\odd{}_{,10}$ also recovered 17/34, versus 15/34 (44.1\%) for calibrated $D$ and 8/34 (23.5\%) for naive $H_5$. The $\odd$ versus calibrated-$D$ discordance table was 14 shared, 3 $\odd$-only (all in $\delta=0.48$, including both moderate-$f_p$ locks), 1 $D$-only (\texttt{V3\_049\_J0039\_k25}), and 16 neither---repeating v2's exact 3--1 margin. Combining v2 and v3 across all 10 fields gives 39/63 (61.9\%) for $\odd$ versus 35/63 (55.6\%) for calibrated $D$ (6--2 paired margin) and 17/63 (27.0\%) for $H_5$, with 0/42 false halvings. In the new unequal-width half-cycle arm (U6, $\delta=0.50$, $a=0.50$), $\odd$ and calibrated $D$ both rescued 3/6 bright-field locks (vs.\ 1/6 for $H_5$), confirming \texttt{V3\_wa050\_J0854\_k10\_25} on reserved photons ($p_{\mathrm{dir}}=9.44\times10^{-5}$, $p_{\mathrm{omn}}=4.48\times10^{-5}$).
+
+\noindent\begin{minipage}{\linewidth}
+\vspace{2pt}
+\begin{center}
+\includegraphics[width=0.97\linewidth]{figs/v3-unseen-pairs.pdf}
+\end{center}
+\vspace{-4pt}
+\captext{\textbf{Figure 2.} Paired Stage-2 holdout probabilities ($B=1{,}048{,}576$) for all 19 Stage-1 $\odd$ selections in the pre-registered v3 unseen-background cohort. Column \texttt{D} marks cases also selected by calibrated $D$ (\texttt{+}); \texttt{m} denotes moderate-$f_p$ replicates ($0.72\text{--}0.78$). Across 18 non-tied selections, Directional yielded a smaller $p$-value in 15/18 cases (median ratio $5.12\times$).}
+\vspace{2pt}
+\end{minipage}
+
+At $p<0.001$ on the 19 v3 Stage-1 selections, Directional confirmed 5/19 versus 3/19 for Omnibus (2--0 paired gain, zero losses; 5 vs.\ 2 at Holm $<0.01$; 6 vs.\ 5 at Holm $<0.05$). Because reserved signal power scales as $f_p^2\sum w_i^2$, lower pulsed fractions shifted many $\delta=0.48$ confirmations into $p\in[10^{-3},0.05]$, where Directional beat Omnibus by $3.5\times\text{--}667\times$ across 15/18 non-tied pairs (median $5.12\times$). No Stage-1 or Stage-2 call in v3 lay within six Monte Carlo standard errors of $0.001$ at $B=1{,}048{,}576$. Pooling v2 and v3 across all 43 Stage-1 selections yields \textbf{16/43 Directional vs.\ 8/43 Omnibus at $p<0.001$ (8--0, zero losses)} and \textbf{16/43 vs.\ 5/43 at Holm $<0.01$ (11--0, zero losses)}.
+
+\ttl{5 \quad High-count null calibration and symmetry stress tests}
+Because 42 blind controls cannot resolve a $10^{-3}$ Type-I error rate or verify post-selection holdout calibration when zero controls enter Stage~2, we ran four companion experiments (S1--S4) using the exact photon weights and barycentric arrival times of the six unseen v3 fields.
+
+\sub{S1 \quad 24,012 exact nulls and post-selection Stage-2 calibration}
+We simulated 24,012 independent exact-null realizations (12,006 exact-0.50 double peaks and 12,006 direct-$1F$ single peaks; 667 per field $\times$ 6 fields $\times$ 3 concentrations) using $B_1=9{,}999$ Stage-1 draws (so $\widehat p\le0.001$ corresponds to $\le9$ exceedances, exact nominal level $0.001000$) and $B_2=19{,}999$ Stage-2 draws on every realization crossing relaxed Stage-1 gate $p_1\le0.05$.
+
+\noindent\begin{minipage}{\linewidth}
+\vspace{2pt}
+\begin{center}\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrr@{}}
+\toprule
+Experiment / Metric & Null Scope & Count & Rate & 95\% Exact CI\\
+\midrule
+Stage 1 $\odd$ ($p_1\le10^{-3}$) & All 24,012 nulls & 18 / 24,012 & 0.000750 & $[0.000444,\,0.001184]$\\
+Stage 1 Cal.\,$D$ ($p_1\le10^{-3}$) & All 24,012 nulls & 20 / 24,012 & 0.000833 & $[0.000509,\,0.001286]$\\
+Stage 1 $\odd{}_{,10}$ ($p_1\le10^{-3}$) & All 24,012 nulls & 24 / 24,012 & 0.001000 & $[0.000641,\,0.001488]$\\
+Naive $H_5(R/2)>H_5(R)$ & Exact 0.50 (12,006) & 230 / 12,006 & 0.019157 & $[0.016780,\,0.021772]$\\
+Naive $H_5(R/2)>H_5(R)$ & Single $1F$ (12,006) & 0 / 12,006 & 0.000000 & $[0.000000,\,0.000307]$\\
+Uncalibrated $D>0$ & All 24,012 nulls & 1,949 / 24,012 & 0.081168 & $[0.077743,\,0.084694]$\\
+\midrule
+Joint S1+S2 ($\odd$ \& Dir $\le10^{-3}$) & All 24,012 nulls & 0 / 24,012 & 0.000000 & $[0.000000,\,0.000154]$\\
+Post-sel.\ Dir ($p_2\le0.05 \mid p_1\le0.05$) & 1,145 sel.\ nulls & 58 / 1,145 & 0.050655 & $[0.038700,\,0.064984]$\\
+Post-sel.\ Dir ($p_2\le0.01 \mid p_1\le0.05$) & 1,145 sel.\ nulls & 14 / 1,145 & 0.012227 & $[0.006700,\,0.020432]$\\
+Post-sel.\ Dir ($p_2\le10^{-3} \mid p_1\le0.05$) & 1,145 sel.\ nulls & 2 / 1,145 & 0.001747 & $[0.000212,\,0.006296]$\\
+Post-sel.\ Omn ($p_2\le0.05 \mid p_1\le0.05$) & 1,145 sel.\ nulls & 55 / 1,145 & 0.048035 & $[0.036386,\,0.062089]$\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\captext{\textbf{Table 4.} High-count exact-null calibration (S1) across the six unseen v3 backgrounds. All three conditionally calibrated Stage-1 statistics track nominal $10^{-3}$, naive $H_5$ is non-pivotal (1.92\% on 0.50 doubles vs.\ 0\% on single peaks), uncalibrated $D>0$ fails at 8.12\%, joint false confirmations are 0/24,012, and Stage~2 remains accurately calibrated conditional on genuine Stage-1 selection ($p_1\le0.05$).}
+\end{minipage}
+
+\noindent\begin{minipage}{\linewidth}
+\vspace{4pt}
+\begin{center}
+\includegraphics[width=\linewidth]{figs/stress-diagnostics.pdf}
+\end{center}
+\vspace{-4pt}
+\captext{\textbf{Figure 3.} Symmetry-breaking and split-design stress tests (1,024 realizations per point, $B=9{,}999$). \textbf{A}: Coherent half-spin exposure modulation $\varepsilon$ on exact-0.50 nulls; shading marks the real Fermi-LAT 53.4-day precession amplitude range ($0.087\text{--}0.176$) across the six fields. \textbf{B}: Within-split same-parity paired events ($\rho$, J1823). \textbf{C}: Systematic linear drift $\delta F\,T_{\mathrm{span}}$ on J1823 ($\delta=0.48,\kappa=25$) comparing rank-interleaved \texttt{confirm\_odd500} against a chronological last-500 holdout.}
+\vspace{2pt}
+\end{minipage}
+
+\sub{S2--S4 \quad Failure modes and why rank-interleaving matters}
+\textbf{Coherent exposure modulation (S2).} Modulating detection probability by $1+\varepsilon\cos(2\pi\phi-\psi)$ at the candidate half-spin $R/2$ breaks sign symmetry systematically (Figure~3A). Joint Stage~1+2 false confirmations remain $0/1{,}024$ through $\varepsilon=0.05$ on both J1823 and J0039, reach $0.49\%\text{--}0.68\%$ at $\varepsilon=0.10$, and surge to $34.4\%$ ($\varepsilon=0.20$) and $92.8\%\text{--}98.1\%$ ($\varepsilon=0.35$). Crucially, Directional is \emph{more} vulnerable than Omnibus to a coherent instrumental bias ($34.4\%$ vs.\ $15.8\%$ at $\varepsilon=0.20$) because a coherent artifact reproduces its own sign across splits. Direct Fourier evaluation of the real Fermi-LAT timestamps across all six unseen fields shows white noise throughout the 1--500~Hz pulsar band (mean Rayleigh $Z_1^2\in[1.92,2.06]$ vs.\ uniform expectation $2.00$), confirming safety for pulsar spins; however, real exposure amplitudes reach $0.087\text{--}0.176$ at the 53.4-day spacecraft precession period and up to $0.138$ at the 96-minute orbit. Conditional sign tests must therefore \emph{not} be applied unadjusted to low-frequency periods near spacecraft timescales.
+
+\textbf{Correlated event pairs (S3).} Copying half-cycle parities across a fraction $\rho$ of adjacent events within each split violates Rademacher independence (Figure~3B). Stage-1 $\odd$ false rates inflate from $0.000$ ($\rho=0$) to $0.0029$ ($\rho=0.10$), $0.0039$ ($\rho=0.25$), and $0.0234$ ($23\times$ nominal at $\rho=0.50$), with unconditional Stage-2 inflating $5\text{--}23\times$. Event deduplication and flare vetting are therefore essential preprocessing prerequisites.
+
+\textbf{Timing drift and split geometry (S4).} Applying a linear frequency mismatch $\delta F\,T_{\mathrm{span}}$ across the 18.4-year mission span to asymmetric $\delta=0.48,\kappa=25$ pulsars (Figure~3C) reveals why holdout partition geometry is decisive. At zero drift, a chronological last-500 holdout slightly outperforms rank-interleaving on J1823 (83.6\% vs.\ 77.0\% confirmation at $p\le10^{-3}$) only because chronological splitting moves higher-weight photons into the reserve. Yet even a tiny 0.10-cycle drift collapses chronological directional confirmation to 5.9\% ($\mathbb{E}[Z]=+1.35$) while rank-interleaved \texttt{confirm\_odd500} retains 32.3\% ($\mathbb{E}[Z]=+2.64$, $5.5\times$ higher power). By 0.25~cycles, phase lag between early training and late holdout photons flips the third and fifth odd harmonics, driving chronological $\mathbb{E}[Z]$ negative ($-0.61$, 0.2\% confirmation) while rank-interleaving remains positive ($+1.30$). Both splits remain calibrated ($0.000\text{--}0.003$) on exact-0.50 nulls across all drifts.
+
+\ttl{6 \quad Reproducibility, provenance, and remaining limits}
+\sub{Data provenance and numerical replay}
+All ten background event lists were prepared from public NASA Fermi-LAT Pass~8 (\texttt{P8R3\_SOURCE\_V3}) FT1/FT2 data anchored to FL16Y source coordinates and barycentered with PINT DE440s; all six v3 fields enforce per-file FT1 $\cap$ FT2 Good Time Intervals and event deduplication. The compiled GPU search binary (\texttt{FP64\_OPS = 0}, zero \texttt{compute-sanitizer} memory errors) was verified against exact-integer-phase CPU folding across all 48 v2 cases (max $|\Delta H_5|\le2.40\times10^{-4}$) and all 96 v3 cases (max $|\Delta H_5|=2.00\times10^{-4}$), with 96/96 v3 injected binaries matching their pre-registered SHA-256 checksums from commit \texttt{b977224}. Every compiled C++ bit-packed randomization call automatically spot-checked 12 independent relabelings against direct NumPy evaluation.
+
+\sub{Remaining scope boundaries}
+Both cohorts test synthetic von Mises double peaks injected into real Fermi-LAT backgrounds rather than real gamma-ray pulsars with known radio fundamentals. Real pulsars can exhibit energy-dependent peak ratios (where photon probability weights couple to pulse morphology), strong timing noise, glitches, or binary orbital modulation that alters phase coherence across multi-decade baselines. Applying this frozen two-stage protocol retrospectively to the Third Fermi-LAT Pulsar Catalog (3PC) double-peaked population---evaluating both blind-search harmonic locks and physical radio/gamma truth---is the natural empirical step beyond synthetic validation.
+
+\sub{Sources and materials}
+{\footnotesize\setlength{\parskip}{2.4pt}
+\refitem{1}{https://arxiv.org/abs/2611.26425}{Pook-Kolb et al. (2026). Gamma-Ray Pulsar Discovery Using a Lattice-Based Method. arXiv:2611.26425.}
+\refitem{2}{https://doi.org/10.3847/1538-4357/ae0b5c}{Clark et al. (2025). Einstein@Home Searches for Gamma-Ray Pulsars in the Inner Galaxy. ApJ 994, 149.}
+\refitem{3}{https://doi.org/10.1088/0004-637X/732/1/38}{Kerr (2011). Improving Sensitivity to Weak Pulsations with Photon Probability Weighting. ApJ 732, 38.}
+\refitem{4}{https://pmc.ncbi.nlm.nih.gov/articles/PMC11064993/}{Liu et al. Projection Test for Mean Vector in High Dimensions. Journal of the American Statistical Association.}
+\refitem{5}{https://doi.org/10.1007/s11749-017-0571-1}{Hemerik and Goeman (2018). Exact testing with random permutations. TEST 27, 811--825.}
+\refitem{6}{https://www.jstor.org/stable/4615733}{Holm (1979). A simple sequentially rejective multiple test procedure. Scand. J. Stat. 6, 65--70.}
+\par\smallskip
+\textbf{Reproducibility artifacts:}
+\href{https://github.com/suzuenhasa/fermi-lattice-gpu}{Repository} $\cdot$
+\href{https://github.com/suzuenhasa/fermi-lattice-gpu/commit/b977224}{v3 Pre-registration (\texttt{b977224})}\\
+Data: \texttt{prospective\_directional\_v2\_benchmark.json}, \texttt{prospective\_v3\_unseen\_benchmark.json},\\
+\texttt{spin\_id\_stress\_tests.json} (in \texttt{results/}).\\
+Scripts: \texttt{spin\_sign\_kernel.py}, \texttt{benchmark\_prospective\_v3\_unseen.py}, \texttt{stress\_test\_spin\_id.py},\\
+\texttt{check\_v3\_summary.py}, \texttt{plot\_v3\_paper\_figures.py} (in \texttt{scripts/}).
+}
+\end{document}
