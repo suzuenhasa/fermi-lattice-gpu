@@ -69,10 +69,17 @@ static void print_usage(const char* prog) {
         "  --torus-f2-max <flt> Activate 5D (+F2) Torus zoom over [-F2_max, +F2_max] Hz/s^2 (default: 0)\n"
         "  --torus-ra-hr <flt>  Counterpart RA override in hours for --shape torus\n"
         "  --torus-dec-deg <f>  Counterpart DEC override in degrees for --shape torus\n"
+        "  --torus-sky-radius-deg <f>\n"
+        "                       Activate 6D A2 Honeycomb Blind-Sky Grid + Ozaki Sky Polish within radius <f> deg\n"
+        "  --torus-harmonics <1..4>\n"
+        "                       Zero-extra-FFT lag-stretched harmonic folding order in C2R scatter (default: 3)\n"
+        "  --torus-deep         Deep whisper follow-up (Top-128 chunks -> 262,144 84-bit Ozaki coherent cands)\n"
         "  --binary-pb <sec>    Activate 7D Spider-Binary Torus mode with optical orbital period Pb in s\n"
         "  --binary-tasc <sec>  Optical epoch of ascending node T_asc in barycentric s relative to PEPOCH\n"
         "  --binary-a1-min <f>  Minimum projected semi-major axis a1 in lt-s (default: 0.02)\n"
         "  --binary-a1-max <f>  Maximum projected semi-major axis a1 in lt-s (default: 0.15)\n"
+        "  --binary-full-orbit  Sweep all 360 deg of unknown T_asc via A2 hexagonal (X, Y) orbital templates\n"
+        "  --binary-orb-step <f>Hexagonal orbital step in lt-s for --binary-full-orbit (default: 0.0020)\n"
         "  --verbose            Print pump-up progress per level\n",
         prog);
 }
@@ -154,10 +161,15 @@ int main(int argc, char** argv) {
         else if (a == "--torus-f2-max") torus_cfg.f2_max = std::strtof(need("--torus-f2-max"), nullptr);
         else if (a == "--torus-ra-hr")  { torus_cfg.target_ra_hr = std::strtod(need("--torus-ra-hr"), nullptr); torus_cfg.has_sky_override = true; }
         else if (a == "--torus-dec-deg"){ torus_cfg.target_dec_deg = std::strtod(need("--torus-dec-deg"), nullptr); torus_cfg.has_sky_override = true; }
+        else if (a == "--torus-sky-radius-deg") torus_cfg.sky_radius_deg = std::strtof(need("--torus-sky-radius-deg"), nullptr);
+        else if (a == "--torus-harmonics") torus_cfg.harmonics_stack = std::atoi(need("--torus-harmonics"));
+        else if (a == "--torus-deep")   torus_cfg.deep_followup = true;
         else if (a == "--binary-pb")    torus_cfg.binary_pb_sec = std::strtod(need("--binary-pb"), nullptr);
         else if (a == "--binary-tasc")  torus_cfg.binary_tasc_sec = std::strtod(need("--binary-tasc"), nullptr);
         else if (a == "--binary-a1-min") torus_cfg.binary_a1_min = std::strtof(need("--binary-a1-min"), nullptr);
         else if (a == "--binary-a1-max") torus_cfg.binary_a1_max = std::strtof(need("--binary-a1-max"), nullptr);
+        else if (a == "--binary-full-orbit") torus_cfg.binary_full_orbit = true;
+        else if (a == "--binary-orb-step") torus_cfg.binary_orb_step = std::strtof(need("--binary-orb-step"), nullptr);
         else if (a == "--heldout")     heldout         = true;
         else if (a == "--polish")      polish          = true;
         else if (a == "--no-polish")   polish          = false;
@@ -210,9 +222,14 @@ int main(int argc, char** argv) {
     if (shape_mode == "torus" && eval_params_str.empty()) {
         torus_cfg.h_thresh = h_thresh;
         torus_cfg.verbose  = verbose;
-        std::printf("[torus] Mode: %s | Band=[%.1f..%.1f Hz] | H-Test: 84-Bit Ozaki INT8-IMMA | 0 CPU threads\n",
-                    (torus_cfg.binary_pb_sec > 0.0 ? "7D SPIDER-BINARY" : (torus_cfg.f2_max > 0.0f ? "5D (+F2 TIMING-NOISE)" : "4D ADAPTIVE C2R-cuFFT")),
-                    torus_cfg.f_min_hz, torus_cfg.f_max_hz);
+        const char* tmode_str = torus_cfg.binary_pb_sec > 0.0
+            ? (torus_cfg.binary_full_orbit ? "7D 360-DEG BLIND-ORBIT SPIDER" : "7D SPIDER-BINARY")
+            : (torus_cfg.sky_radius_deg > 0.0f ? "6D HONEYCOMB BLIND-SKY"
+               : (torus_cfg.f2_max > 0.0f ? "5D (+F2 TIMING-NOISE)" : "4D ADAPTIVE C2R-cuFFT"));
+        std::printf("[torus] Mode: %s | Band=[%.1f..%.1f Hz] | HarmStack=%d%s | H-Test: 84-Bit Ozaki INT8-IMMA | 0 CPU threads\n",
+                    tmode_str, torus_cfg.f_min_hz, torus_cfg.f_max_hz,
+                    std::max(1, std::min(4, torus_cfg.harmonics_stack)),
+                    torus_cfg.deep_followup ? " | DEEP-262K" : "");
         TorusSearchResult tres;
         if (!run_gpu_torus_search(data, torus_cfg, tres)) {
             std::fprintf(stderr, "[torus] GPU Torus search failed (OOM or cuFFT plan error)\n");
@@ -232,6 +249,8 @@ int main(int argc, char** argv) {
                 std::snprintf(
                     buf, sizeof(buf),
                     "{\"input\":\"%s\",\"gpu\":\"%s\",\"shape\":\"torus\",\"htest_mode\":\"ozaki\","
+                    "\"harmonics_stack\":%d,\"deep_followup\":%s,\"sky_radius_deg\":%.5f,"
+                    "\"sky_hex_points\":%d,\"binary_full_orbit\":%s,\"orbit_hex_templates\":%d,"
                     "\"bands_run\":%d,\"total_ffts\":%lld,\"h_thresh\":%.4f,\"hstat_n\":%d,"
                     "\"mjd_min\":%.6f,\"mjd_max\":%.6f,"
                     "\"locked_on\":%s,\"best_H\":%.6f,\"best_m\":%d,\"stage1_sigma\":%.4f,"
@@ -244,7 +263,10 @@ int main(int argc, char** argv) {
                     "\"harmonics_re\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
                     "\"harmonics_im\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
                     "\"wall_s\":%.3f,\"stage1_ms\":%.2f,\"zoom_ms\":%.2f}\n",
-                    input_path.c_str(), prop.name, tres.bands_run, tres.total_ffts, h_thresh, data.n_hstat,
+                    input_path.c_str(), prop.name,
+                    tres.harmonics_used, torus_cfg.deep_followup ? "true" : "false", torus_cfg.sky_radius_deg,
+                    tres.sky_hex_points, torus_cfg.binary_full_orbit ? "true" : "false", tres.orbit_hex_templates,
+                    tres.bands_run, tres.total_ffts, h_thresh, data.n_hstat,
                     mjd_lo, mjd_hi,
                     tres.locked_on ? "true" : "false", tres.best_H, tres.best_detail.best_m, tres.best_stage1_sigma,
                     p0, tres.best_f0, tres.best_f1, tres.best_f2,
