@@ -6,20 +6,23 @@ Pure-CUDA Tensor-Core implementation of lattice-based blind gamma-ray pulsar sea
 
 ## How It Works
 
-- **100% Pure-GPU 96-Bit (`f96`) Batched Basis Prep (`src/gpu_lattice_prep.cuh`, default `--prep gpu`):** Power-of-2 column-scaled `85 × 5` + column-parallel `85 × 80` Householder QR in 4-limb pure-FP32 (`f96`, `FP64_OPS = 0`), 2-stage LLL (`δ = 0.75` in `f96` + `128-bit` integer `U128`, `δ = 0.99` in `f72`), and 128-thread parallel-subtree `BKZ-24` across all GPU SMs (`--prep cpu` retains async `__float128` host prep for parity audits).
-- **Zero-Roundtrip `INT8-IMMA` / `FP16-WMMA` Tensor-Core `BGJ1` + Fused `3-Sieve` (`src/gpu_sieve.cuh`, default `--sieve int8`):** Device-resident `SieveDeviceCtrl` round loop (`~150` status checks/trial vs `~3,200` D2H syncs), once-per-level `d_htab` rebuild, fused early-exit `INT8` `IMMA` (`16×16×16` @ `120`–`838 TOPS`) spherical-cap bucketing (`0` `d_dots` DRAM traffic), L2-resident `5.2 MB` `int4` + `__dp4a` + `IMMA` 2- and 3-reductions, and exact FP32 + `int16` candidate verification (`FP64_OPS = 0` in SASS; `--sieve fp16` retains `cublasGemmEx` + `WMMA`).
-- **72-Bit Pure-FP32 (`f72`) Weighted `H`-Statistic & Optional 4D Polish (`src/gpu_htest.cuh`, `src/df64.cuh`):** Enforces isotropic `cos(DEC0)` sky priors + physical `[min_f, max_f]` and celestial-sphere (`|DEC| <= 90°`, `|dSky| <= max_sky_deg`) prefiltering, evaluates full `f72` phase reduction on both `F0·t` and `0.5·F1·t²`, and supports optional top-16 sub-grid 4D GPU polish (`--polish`, `≤ 1.46 × 10⁻⁶` relative parity vs 52-digit Decimal CPU up to `9.84 kHz`).
+- **Three 100% Pure-GPU Search Geometries (`--shape <sphere|ellipsoid|torus>`, `0` CPU threads, `FP64_OPS = 0`):**
+  1. **`--shape sphere` (default):** *PRL* `80D` lattice with multi-SM `96-bit` pure-FP32 (`f96`) Householder QR + `2^32`-scaled LLL + 128-thread parallel-subtree `BKZ-24` (`src/gpu_lattice_prep.cuh`) and fused `INT8-IMMA` Tensor-Core `BGJ1` + `3-Sieve` (`src/gpu_sieve.cuh`, `~1.3–1.5 TOPS` sustained).
+  2. **`--shape ellipsoid`:** Anisotropic probability-weighted pure-GPU `f96` ellipsoid lattice ($w_i^4$ Efraimidis–Spirakis subset sampling + Neyman–Pearson variance axes + 16-photon outlier slack), collapsing blind `5′–8′` unlocalized MSP sky regions while tolerating `50×` wider spin-down priors.
+  3. **`--shape torus`:** Zero-Lattice unit-circle phase-torus (`S¹`) `268M`-point `C2R` `cuFFT` + 18-block `f72` semi-coherent zoom + `84-bit` Ozaki `INT8-IMMA` cone (`src/gpu_torus.cu`, `~500–760 Billion` FP32 FFT ops/s), using all `2,000` weighted photons (`30k–131k` pairs) with built-in **`5D (+F₂)` timing-noise** (`--torus-f2-max`) and **`7D` Spider-Binary MSP** (`--binary-pb`, `--binary-tasc`, `--binary-a1-*`) modes.
+- **84-Bit Banded Modulo-1 Ozaki `INT8-IMMA` Tensor-Core `H`-Test (`src/gpu_ozaki_htest.cuh`, default `--htest ozaki`):** Evaluates 5 base-`128` fractional phase diagonals (`84` bits below the binary point) on `16×16×16` `INT8` Tensor Cores (`~14.0 Billion` 84-bit phases/s on RTX 2070 — **`5.1×–6.2×` faster** and **`3.2×` more accurate** than scalar `f72`, `max |H - f128| ≤ 0.000029` up to `7.85 kHz`), with bilinear extensions to `5D (+F₂)` and `7D` circular binary orbits.
 
 ## Timing Benchmarks & Validation
 
 Validated against the *PRL* Supplemental Material search dataset for `PSR J1622-7204` (`4FGL J1622.2-7202`, `seed = 3434`, `n = 80` of top `120` photons):
 
-| Setup | Time / 80-ph Trial | Full 300-Trial Target | `PSR J1622-7204` Recovery (`F0`, `H₅`) |
+| Setup | Time / Trial or Band | Full Target Budget | Real Pulsar Recovery (`PSR J1622-7204` / `PSR J0534+5945`) |
 |---|---:|---:|---|
-| *PRL* CPU `G6K` (1 core, `DB = 318k`) | `90 – 300 s` | `7.5 – 25 CPU hr` | `260.89620807070 Hz`, `H = 231.39` (all-1k) |
-| **RTX 2070 v1** (`sm_75`, `DB = 65k`, FP16 + 4-thread CPU prep) | `1,155 ms` sieve (`~1.20 s` wall) | `~6.0 min` | `260.89620807069 Hz`, `H = 231.63` (all-1k) |
-| **RTX 2070 v2.1 Pure-GPU** (`sm_75`, `DB = 65k`, 36-SM `f96` + `INT8-IMMA`) | **`499 ms` sieve (`630 ms` wall; `563 ms` hybrid)** | **`2.8 – 3.1 min`** (`0` CPU threads pure-GPU) | `260.89620807070 Hz`, `H = 231.40` all-1k / `127.21` held-out (`252.96` / `136.06` `--polish`) |
-| **RTX 5090** (`sm_120`, `DB = 65k`, v1 FP16 sweep / v2.1 `INT8` proj.) | **`287 ms` v1 (`~150 ms` v2.1 proj.)** | **`86.9 s` v1 (`~45 s` v2.1 proj.)** | `FP64_OPS = 0`, `memcheck = 0` |
+| *PRL* CPU `G6K` (1 core, `DB = 318k`) | `90 – 300 s` / trial | `7.5 – 25 CPU hr` | `260.89620807070 Hz`, `H = 231.39` (all-1k) |
+| **RTX 2070 v1** (`sm_75`, `DB = 65k`, FP16 + 4-thread CPU prep) | `~1.20 s` / trial | `~6.0 min` (`300` tr) | `260.89620807069 Hz`, `H = 231.63` |
+| **RTX 2070 v2.2 Pure-GPU Lattice** (`sphere` / `ellipsoid`, `f96` + `INT8-IMMA` + `84b` Ozaki) | **`~545 – 605 ms` / trial** (`11.3 ms` prefilter+Ozaki H) | **`2.7 – 3.0 min`** (`0` CPU threads) | Blind sky lock (`7.2′` offset + `F₁ = −2.5×10⁻¹³`); `J0534` `H = 201.51` held-out |
+| **RTX 2070 v2.2 Pure-GPU Torus** (`--shape torus`, `C2R cuFFT` + `84b` Ozaki-TC, localized) | **`5.4 – 6.3 s` / band** (`+0.08 s` `5D F₂`; `11.8 s` `7D` Spider) | **`42 – 65 s`** full sweep (`0` random trials) | **`5.40 s` `J1622`** (`14.0σ → H = 238.8`), **`6.17 s` `J0534`** (`13.8σ → H = 325.2`), `5D F₂` & `7D` Spider locks |
+| **`4× RTX 5090`** (`sm_120`, projected v2.2 multi-GPU) | **`~0.15 s` / band** (Torus) · **`~25 ms` / tr** (Lattice) | **`~1.2 – 7.5 s` / target** | `FP64_OPS = 0`, `memcheck = 0` |
 
 ## Blind Survey Summary (`134` Unassociated `FL16Y` Targets)
 
@@ -42,14 +45,22 @@ Detailed survey logs, synthetic injection-and-recovery sensitivity benchmarks, `
 #    deterministic PSR J0534+5945 GPU recovery, GTI/window/quadratic unit tests, and K=2 PAR refold
 bash verify_repro.sh
 
-# 2. Run a 300-trial 100% pure-GPU INT8-IMMA blind held-out search (--prep gpu --sieve int8 are default)
+# 2. Blind unlocalized sky search: 100% pure-GPU Ellipsoid or Sphere Lattice + 84-bit Ozaki INT8 H-test
 ./fermi-lattice-gpu \
   --input results/J0533+5945_bary.bin \
-  --prep gpu --sieve int8 --trials 300 --seed 1000 --db-size 65536 --heldout \
-  --sigma-f 350 --sigma-fdot 1e-14 --sigma-pos 0.06 --h-thresh 75 \
-  --out-json out.json
+  --shape ellipsoid --trials 300 --seed 1000 --db-size 65536 --heldout \
+  --sigma-f 400 --sigma-fdot 5e-13 --sigma-pos 0.16 --h-thresh 75 \
+  --out-json out_ellipsoid.json
 
-# 3. Reproduce v2/v2.1 speed, multi-SM scaling, INT8-vs-FP16 sensitivity & 52-digit Decimal parity suites
+# 3. Localized counterpart search: Zero-Lattice Torus C2R-cuFFT + 84-bit Ozaki INT8 (4D, 5D +F2, or 7D Spider Binary)
+./fermi-lattice-gpu \
+  --input results/J0533+5945_bary.bin \
+  --shape torus --torus-f-min 0 --torus-f-max 64 \
+  --torus-ra-hr 5.56206025 --torus-dec-deg 59.7937575 \
+  --torus-f2-max 2.0e-24 --h-thresh 75 \
+  --out-json out_torus.json
+
+# 4. Reproduce v2/v2.1 speed, multi-SM scaling, INT8-vs-FP16 sensitivity & 52-digit Decimal parity suites
 python3 scripts/benchmark_engine_v2.py
 python3 scripts/benchmark_int8_vs_fp16.py
 

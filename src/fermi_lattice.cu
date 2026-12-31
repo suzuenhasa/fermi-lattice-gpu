@@ -3,8 +3,10 @@
 
 #include "df64.cuh"
 #include "gpu_htest.cuh"
+#include "gpu_ozaki_htest.cuh"
 #include "gpu_lattice_prep.cuh"
 #include "gpu_sieve.cuh"
+#include "gpu_torus.hpp"
 #include "lattice_prep.hpp"
 
 #include <algorithm>
@@ -27,13 +29,17 @@ using namespace fermilattice;
 static void print_usage(const char* prog) {
     std::printf(
         "Usage: %s --input <bary.bin> [options]\n"
+        "  --shape <sphere|ellipsoid|torus>\n"
+        "                       Search geometry: 'sphere' (PRL 80D lattice, default), 'ellipsoid' (w^4 + slack\n"
+        "                       anisotropic pure-GPU lattice), or 'torus' (Zero-Lattice C2R cuFFT + 84-bit Ozaki-TC)\n"
+        "  --htest <ozaki|f72>  H-test engine: 'ozaki' (84-bit INT8-IMMA Tensor-Core, default) or 'f72' (scalar)\n"
         "  --prep <gpu|cpu>     Basis prep engine: 'gpu' (100%% pure-CUDA f96 batched, default) or 'cpu' (__float128)\n"
         "  --sieve <int8|fp16>  Tensor-Core sieve precision: 'int8' (IMMA 120/838 TOPS fused, default) or 'fp16' (WMMA)\n"
         "  --prep-batch <int>   Concurrent GPU SM blocks per basis-prep batch (default: GPU SM count)\n"
         "  --subset-file <txt>  Exact 80 photon indices (e.g. results/J0533_verify_subset.txt)\n"
         "  --seed <int>         Starting RNG seed (default: 3434)\n"
         "  --trials <int>       Number of 80-of-pool trials (default: 1)\n"
-        "  --pool-size <int>    Top-weighted photon pool to sample 80 from (default: 120)\n"
+        "  --pool-size <int>    Top-weighted photon pool to sample 80 from (default: 120; auto >=140 on ellipsoid)\n"
         "  --hstat-n <int>      Top-weighted photons for H-test (default: 1000)\n"
         "  --sigma-f <float>    Frequency prior sigma_f in Hz (default: 300.0)\n"
         "  --sigma-fdot <float> Spindown prior sigma_fdot in Hz/s (default: 1e-14)\n"
@@ -56,6 +62,17 @@ static void print_usage(const char* prog) {
         "  --eval-params <csv>  Score a single fixed candidate phi0,F0,F1,RA_hr,DEC_deg on GPU and exit\n"
         "  --mjd-min <float>    Minimum MJD time window (default: 0)\n"
         "  --mjd-max <float>    Maximum MJD time window (default: 1e9)\n"
+        "  --torus-f-min <flt>  Torus cuFFT minimum frequency in Hz (default: 0.0)\n"
+        "  --torus-f-max <flt>  Torus cuFFT maximum frequency in Hz (default: 320.0)\n"
+        "  --torus-f1-min <flt> Torus cuFFT spin-down floor in Hz/s (default: -1.0e-13)\n"
+        "  --torus-f1-max <flt> Torus cuFFT spin-down ceiling in Hz/s (default: +2.0e-15)\n"
+        "  --torus-f2-max <flt> Activate 5D (+F2) Torus zoom over [-F2_max, +F2_max] Hz/s^2 (default: 0)\n"
+        "  --torus-ra-hr <flt>  Counterpart RA override in hours for --shape torus\n"
+        "  --torus-dec-deg <f>  Counterpart DEC override in degrees for --shape torus\n"
+        "  --binary-pb <sec>    Activate 7D Spider-Binary Torus mode with optical orbital period Pb in s\n"
+        "  --binary-tasc <sec>  Optical epoch of ascending node T_asc in barycentric s relative to PEPOCH\n"
+        "  --binary-a1-min <f>  Minimum projected semi-major axis a1 in lt-s (default: 0.02)\n"
+        "  --binary-a1-max <f>  Maximum projected semi-major axis a1 in lt-s (default: 0.15)\n"
         "  --verbose            Print pump-up progress per level\n",
         prog);
 }
@@ -67,6 +84,10 @@ int main(int argc, char** argv) {
     std::string eval_params_str;
     std::string prep_mode  = "gpu";
     std::string sieve_mode = "int8";
+    std::string shape_mode = "sphere";
+    std::string htest_mode = "ozaki";
+    TorusSearchConfig torus_cfg;
+    bool user_set_pool = false;
     uint64_t seed_start = 3434;
     int trials     = 1;
     int pool_size  = 120;
@@ -99,6 +120,8 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--input")            input_path      = need("--input");
+        else if (a == "--shape")       shape_mode      = need("--shape");
+        else if (a == "--htest")       htest_mode      = need("--htest");
         else if (a == "--prep")        prep_mode       = need("--prep");
         else if (a == "--sieve")       sieve_mode      = need("--sieve");
         else if (a == "--prep-batch")  prep_batch      = std::atoi(need("--prep-batch"));
@@ -107,7 +130,7 @@ int main(int argc, char** argv) {
         else if (a == "--eval-params") eval_params_str = need("--eval-params");
         else if (a == "--seed")        seed_start      = std::strtoull(need("--seed"), nullptr, 10);
         else if (a == "--trials")      trials          = std::atoi(need("--trials"));
-        else if (a == "--pool-size")   pool_size       = std::atoi(need("--pool-size"));
+        else if (a == "--pool-size")   { pool_size     = std::atoi(need("--pool-size")); user_set_pool = true; }
         else if (a == "--hstat-n")     hstat_n         = std::atoi(need("--hstat-n"));
         else if (a == "--sigma-f")     sigma_f         = std::strtod(need("--sigma-f"), nullptr);
         else if (a == "--sigma-fdot")  sigma_fdot      = std::strtod(need("--sigma-fdot"), nullptr);
@@ -124,6 +147,17 @@ int main(int argc, char** argv) {
         else if (a == "--h-thresh")    h_thresh        = std::strtof(need("--h-thresh"), nullptr);
         else if (a == "--mjd-min")     mjd_min         = std::strtod(need("--mjd-min"), nullptr);
         else if (a == "--mjd-max")     mjd_max         = std::strtod(need("--mjd-max"), nullptr);
+        else if (a == "--torus-f-min") torus_cfg.f_min_hz = std::strtof(need("--torus-f-min"), nullptr);
+        else if (a == "--torus-f-max") torus_cfg.f_max_hz = std::strtof(need("--torus-f-max"), nullptr);
+        else if (a == "--torus-f1-min") { torus_cfg.f1_min = std::strtof(need("--torus-f1-min"), nullptr); torus_cfg.user_set_f1 = true; }
+        else if (a == "--torus-f1-max") { torus_cfg.f1_max = std::strtof(need("--torus-f1-max"), nullptr); torus_cfg.user_set_f1 = true; }
+        else if (a == "--torus-f2-max") torus_cfg.f2_max = std::strtof(need("--torus-f2-max"), nullptr);
+        else if (a == "--torus-ra-hr")  { torus_cfg.target_ra_hr = std::strtod(need("--torus-ra-hr"), nullptr); torus_cfg.has_sky_override = true; }
+        else if (a == "--torus-dec-deg"){ torus_cfg.target_dec_deg = std::strtod(need("--torus-dec-deg"), nullptr); torus_cfg.has_sky_override = true; }
+        else if (a == "--binary-pb")    torus_cfg.binary_pb_sec = std::strtod(need("--binary-pb"), nullptr);
+        else if (a == "--binary-tasc")  torus_cfg.binary_tasc_sec = std::strtod(need("--binary-tasc"), nullptr);
+        else if (a == "--binary-a1-min") torus_cfg.binary_a1_min = std::strtof(need("--binary-a1-min"), nullptr);
+        else if (a == "--binary-a1-max") torus_cfg.binary_a1_max = std::strtof(need("--binary-a1-max"), nullptr);
         else if (a == "--heldout")     heldout         = true;
         else if (a == "--polish")      polish          = true;
         else if (a == "--no-polish")   polish          = false;
@@ -131,10 +165,17 @@ int main(int argc, char** argv) {
         else if (a == "--verbose")     verbose         = true;
         else { print_usage(argv[0]); return 1; }
     }
-    if (input_path.empty() || (prep_mode != "gpu" && prep_mode != "cpu") ||
+    if (input_path.empty() ||
+        (shape_mode != "sphere" && shape_mode != "ellipsoid" && shape_mode != "torus") ||
+        (htest_mode != "ozaki" && htest_mode != "f72") ||
+        (prep_mode != "gpu" && prep_mode != "cpu") ||
         (sieve_mode != "int8" && sieve_mode != "fp16")) {
         print_usage(argv[0]);
         return 1;
+    }
+    if (shape_mode == "ellipsoid") {
+        prep_mode = "gpu"; // Shape 2 runs 100% pure-GPU!
+        if (!user_set_pool && pool_size < 140) pool_size = 140;
     }
 
     cudaDeviceProp prop{};
@@ -149,10 +190,12 @@ int main(int argc, char** argv) {
     std::printf("  GPU: %s (%d SMs, %.0f MB VRAM, sm_%d%d) | FP64_OPS = 0\n",
                 prop.name, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0 * 1024.0),
                 prop.major, prop.minor);
-    std::printf("  Prep: %s%s | Sieve: %s-TC | DB=%d | l=%d->%d | BKZ-%d | sf=%.1fHz sfd=%.1e pos=%.3fd%s%s\n",
+    std::printf("  Shape: %s | Prep: %s%s | Sieve: %s-TC | H-Test: %s | DB=%d | l=%d->%d | BKZ-%d | sf=%.1fHz sfd=%.1e pos=%.3fd%s%s\n",
+                shape_mode.c_str(),
                 use_gpu_prep ? "PURE-GPU f96" : "CPU __float128",
                 use_gpu_prep ? (" (batch=" + std::to_string(eff_prep_batch) + ")").c_str() : "",
                 (sieve_mode == "int8" ? "INT8-IMMA" : "FP16-WMMA"),
+                (htest_mode == "ozaki" ? "84b-OZAKI-INT8" : "72b-SCALAR"),
                 db_size, l_start, l_stop, bkz_beta, sigma_f, sigma_fdot, sigma_pos,
                 heldout ? " | HELDOUT-H" : "",
                 polish ? " | 4D-POLISH" : "");
@@ -163,6 +206,65 @@ int main(int argc, char** argv) {
     std::printf("[data] Loaded %d photons (top %d for H-test, pool=%zu) | RA0=%.6fh DEC0=%.6fd Epoch=%.6f\n",
                 data.n_total, data.n_hstat, data.pool_120.size(),
                 data.alpha0_hr, data.delta0_deg, data.epoch_mjd);
+
+    if (shape_mode == "torus" && eval_params_str.empty()) {
+        torus_cfg.h_thresh = h_thresh;
+        torus_cfg.verbose  = verbose;
+        std::printf("[torus] Mode: %s | Band=[%.1f..%.1f Hz] | H-Test: 84-Bit Ozaki INT8-IMMA | 0 CPU threads\n",
+                    (torus_cfg.binary_pb_sec > 0.0 ? "7D SPIDER-BINARY" : (torus_cfg.f2_max > 0.0f ? "5D (+F2 TIMING-NOISE)" : "4D ADAPTIVE C2R-cuFFT")),
+                    torus_cfg.f_min_hz, torus_cfg.f_max_hz);
+        TorusSearchResult tres;
+        if (!run_gpu_torus_search(data, torus_cfg, tres)) {
+            std::fprintf(stderr, "[torus] GPU Torus search failed (OOM or cuFFT plan error)\n");
+            return 1;
+        }
+        if (!out_json.empty()) {
+            double mjd_lo = data.h_mjds.empty() ? 0.0 : *std::min_element(data.h_mjds.begin(), data.h_mjds.end());
+            double mjd_hi = data.h_mjds.empty() ? 0.0 : *std::max_element(data.h_mjds.begin(), data.h_mjds.end());
+            double p0 = f72_to_double(tres.best_p_f72[0]);
+            double p1 = f72_to_double(tres.best_p_f72[1]);
+            double p2 = f72_to_double(tres.best_p_f72[2]);
+            double p3 = f72_to_double(tres.best_p_f72[3]);
+            double p4 = f72_to_double(tres.best_p_f72[4]);
+            std::ofstream jf(out_json);
+            if (jf) {
+                char buf[6144];
+                std::snprintf(
+                    buf, sizeof(buf),
+                    "{\"input\":\"%s\",\"gpu\":\"%s\",\"shape\":\"torus\",\"htest_mode\":\"ozaki\","
+                    "\"bands_run\":%d,\"total_ffts\":%lld,\"h_thresh\":%.4f,\"hstat_n\":%d,"
+                    "\"mjd_min\":%.6f,\"mjd_max\":%.6f,"
+                    "\"locked_on\":%s,\"best_H\":%.6f,\"best_m\":%d,\"stage1_sigma\":%.4f,"
+                    "\"phi0\":%.17g,\"F0\":%.17g,\"F1\":%.17g,\"F2\":%.17g,"
+                    "\"RA_hr\":%.17g,\"DEC_deg\":%.17g,\"epoch_mjd\":%.17g,"
+                    "\"binary_a1_lts\":%.9g,\"binary_pb_sec\":%.12g,\"binary_tasc_sec\":%.12g,"
+                    "\"p_vec\":[%.17g,%.17g,%.17g,%.17g,%.17g],"
+                    "\"p_f72\":[[%.17g,%.17g,%.17g],[%.17g,%.17g,%.17g],[%.17g,%.17g,%.17g],[%.17g,%.17g,%.17g],[%.17g,%.17g,%.17g]],"
+                    "\"H_branches\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
+                    "\"harmonics_re\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
+                    "\"harmonics_im\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
+                    "\"wall_s\":%.3f,\"stage1_ms\":%.2f,\"zoom_ms\":%.2f}\n",
+                    input_path.c_str(), prop.name, tres.bands_run, tres.total_ffts, h_thresh, data.n_hstat,
+                    mjd_lo, mjd_hi,
+                    tres.locked_on ? "true" : "false", tres.best_H, tres.best_detail.best_m, tres.best_stage1_sigma,
+                    p0, tres.best_f0, tres.best_f1, tres.best_f2,
+                    tres.ra_hr, tres.dec_deg, data.epoch_mjd,
+                    tres.best_a1_lts, tres.best_pb_sec, tres.best_tasc_sec,
+                    p0, p1, p2, p3, p4,
+                    tres.best_p_f72[0].hi, tres.best_p_f72[0].mid, tres.best_p_f72[0].lo,
+                    tres.best_p_f72[1].hi, tres.best_p_f72[1].mid, tres.best_p_f72[1].lo,
+                    tres.best_p_f72[2].hi, tres.best_p_f72[2].mid, tres.best_p_f72[2].lo,
+                    tres.best_p_f72[3].hi, tres.best_p_f72[3].mid, tres.best_p_f72[3].lo,
+                    tres.best_p_f72[4].hi, tres.best_p_f72[4].mid, tres.best_p_f72[4].lo,
+                    tres.best_detail.h_branches[0], tres.best_detail.h_branches[1], tres.best_detail.h_branches[2], tres.best_detail.h_branches[3], tres.best_detail.h_branches[4],
+                    tres.best_detail.re[0], tres.best_detail.re[1], tres.best_detail.re[2], tres.best_detail.re[3], tres.best_detail.re[4],
+                    tres.best_detail.im[0], tres.best_detail.im[1], tres.best_detail.im[2], tres.best_detail.im[3], tres.best_detail.im[4],
+                    tres.wall_s, tres.stage1_ms, tres.zoom_ms);
+                jf << buf;
+            }
+        }
+        return 0;
+    }
 
     GpuSieveWorkspace ws;
     if (!ws.init(db_size, data.n_hstat, eff_prep_batch)) {
@@ -287,6 +389,7 @@ int main(int argc, char** argv) {
     fcfg.cos_dec0    = static_cast<float>(std::max(0.05, std::cos(data.delta0_deg * 3.14159265358979323846 / 180.0)));
     fcfg.max_sky_deg = max_sky_deg;
     fcfg.sieve_int8  = (sieve_mode == "int8");
+    fcfg.htest_ozaki = (htest_mode == "ozaki");
     fcfg.polish      = polish;
     for (int p = 1; p <= 4; ++p) {
         double span = std::max(1e-12, s_max[p] - s_min[p]);
@@ -388,7 +491,8 @@ int main(int argc, char** argv) {
                 seed_start, b_start, cur_batch,
                 eta0, eta1, eta2, eta3, eta4,
                 bkz_beta, bkz_tours,
-                ws.d_gh_pref, ws.d_prep_scratch, ws.d_prep_slots);
+                ws.d_gh_pref, ws.d_prep_scratch, ws.d_prep_slots,
+                ws.d_w_hstat_base, (shape_mode == "ellipsoid" ? 1 : 0));
             cudaDeviceSynchronize();
             double batch_prep_ms = (wall_now() - t_p0) * 1e3;
             double per_slot_prep_ms = batch_prep_ms / std::max(1, cur_batch);
@@ -514,7 +618,7 @@ int main(int argc, char** argv) {
             char buf[6144];
             std::snprintf(
                 buf, sizeof(buf),
-                "{\"input\":\"%s\",\"gpu\":\"%s\",\"prep_mode\":\"%s\",\"sieve_mode\":\"%s\",\"prep_batch\":%d,\"polish\":%s,"
+                "{\"input\":\"%s\",\"gpu\":\"%s\",\"shape\":\"%s\",\"htest_mode\":\"%s\",\"prep_mode\":\"%s\",\"sieve_mode\":\"%s\",\"prep_batch\":%d,\"polish\":%s,"
                 "\"trials_run\":%d,\"trials_max\":%d,"
                 "\"h_thresh\":%.4f,\"hstat_n\":%d,\"pool_n\":%d,\"db_size\":%d,"
                 "\"mjd_min\":%.6f,\"mjd_max\":%.6f,"
@@ -527,7 +631,7 @@ int main(int argc, char** argv) {
                 "\"harmonics_re\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
                 "\"harmonics_im\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
                 "\"wall_s\":%.3f,\"avg_prep_ms\":%.2f,\"avg_sieve_ms\":%.2f,\"avg_htest_ms\":%.2f,\"best_subset\":[",
-                input_path.c_str(), prop.name, prep_mode.c_str(), sieve_mode.c_str(), eff_prep_batch, polish ? "true" : "false",
+                input_path.c_str(), prop.name, shape_mode.c_str(), htest_mode.c_str(), prep_mode.c_str(), sieve_mode.c_str(), eff_prep_batch, polish ? "true" : "false",
                 trials_run, trials,
                 h_thresh, data.n_hstat, static_cast<int>(data.pool_120.size()), db_size,
                 mjd_min, mjd_max,

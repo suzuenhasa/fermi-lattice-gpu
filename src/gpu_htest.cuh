@@ -28,7 +28,7 @@ struct HTestDetail {
 };
 
 // Pure-GPU held-out photon weight masking + 48-bit df64 sum(w^2) normalization (FP64_OPS = 0, zero D2H/H2D!)
-__global__ void gpu_build_heldout_weights_kernel(
+[[maybe_unused]] static __global__ void gpu_build_heldout_weights_kernel(
     const float* __restrict__ d_w_base,    // [n_hstat]
     int n_hstat,
     const int* __restrict__ d_subset80,    // [80] or nullptr
@@ -72,7 +72,7 @@ __global__ void gpu_build_heldout_weights_kernel(
 //   - Computes p[0..4] = sign * x * UF in exact 72-bit pure-FP32 (f72, FP64_OPS = 0)
 //   - Enforces physical frequency range [min_f, max_f], physical declination |DEC| <= 90 deg,
 //     and angular sky prior box |dSky| <= max_sky_deg before compacting into d_cands!
-__global__ void gpu_prefilter_mono_kernel(
+[[maybe_unused]] static __global__ void gpu_prefilter_mono_kernel(
     const int16_t* __restrict__ d_x,       // [M * 80]
     const float*   __restrict__ d_norm2,   // [M]
     const int64_t* __restrict__ d_U,       // [80 * 80] row-major U[i*80 + j]
@@ -268,7 +268,7 @@ __device__ __forceinline__ float eval_htest_block128(
 }
 
 // 1 thread block (128 threads = 4 warps) per surviving physical candidate!
-__global__ void gpu_eval_htest_kernel(
+[[maybe_unused]] static __global__ void gpu_eval_htest_kernel(
     const CandidateP* __restrict__ d_cands,
     const int* __restrict__ d_n_cands_ptr,
     int max_cands,
@@ -298,7 +298,7 @@ __global__ void gpu_eval_htest_kernel(
 
 // Device-side Top-K H-test selector (eliminates 260 KB variable-length h_H D2H array copy!)
 // Selects up to kPolishTopK (16) distinct best-scoring candidates on 256 threads in < 15 us.
-__global__ void gpu_select_topk_htest_kernel(
+[[maybe_unused]] static __global__ void gpu_select_topk_htest_kernel(
     const CandidateP* __restrict__ d_cands,
     const float* __restrict__ d_H_out,
     const int* __restrict__ d_n_cands_ptr,
@@ -365,7 +365,7 @@ __global__ void gpu_select_topk_htest_kernel(
 
 // Pure-GPU Sub-Grid 4D Coordinate Pattern Polish (<<<kPolishTopK, 128>>>, FP64_OPS = 0!)
 // Refines (F0, F1, F0*dRA, F0*dDEC) from +-0.20 cycle down to +-0.006 cycle across all n_hstat photons in ~0.3 ms!
-__global__ void gpu_polish_top_cands_kernel(
+[[maybe_unused]] static __global__ void gpu_polish_top_cands_kernel(
     CandidateP* __restrict__ d_topk_cands,
     float*      __restrict__ d_topk_H,
     const int*  __restrict__ d_n_topk,
@@ -453,7 +453,7 @@ __global__ void gpu_polish_top_cands_kernel(
 }
 
 // Single-block detail scorer for the best Top-K candidate (captures exact per-harmonic sums & branches)
-__global__ void gpu_eval_best_topk_detail_kernel(
+[[maybe_unused]] static __global__ void gpu_eval_best_topk_detail_kernel(
     const CandidateP* __restrict__ d_topk_cands,
     const float*      __restrict__ d_topk_H,
     const int*        __restrict__ d_n_topk,

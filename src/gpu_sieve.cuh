@@ -13,6 +13,7 @@
 
 #include "df64.cuh"
 #include "gpu_htest.cuh"
+#include "gpu_ozaki_htest.cuh"
 #include "gpu_lattice_prep.cuh"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -1159,6 +1160,7 @@ struct SieveFilterConfig {
     float cos_dec0    = 1.0f;
     float max_sky_deg = 2.5f;
     bool  sieve_int8  = true;
+    bool  htest_ozaki = true;
     bool  polish      = false;
     float polish_step[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 };
@@ -1213,6 +1215,15 @@ struct GpuSieveWorkspace {
     CandidateP*  d_win_cand = nullptr;
     HTestDetail* d_H_detail = nullptr;
     int          n_hstat_alloc = 0;
+
+    // 84-Bit Banded Modulo-1 Ozaki INT8-IMMA H-Test buffers (~10.5 MB for M_max=65536)
+    signed char* d_oz_S_i8 = nullptr;
+    signed char* d_oz_P_i8 = nullptr;
+    uint32_t*    d_oz_p0   = nullptr;
+    int          oz_ph_pad = 0;
+    int          oz_cands_pad = 0;
+    bool         oz_photons_sliced = false;
+    OzakiMap32   oz_map32{};
 
     // Pure-GPU multi-SM basis prep buffers
     int*             d_pool_120 = nullptr;
@@ -1281,6 +1292,14 @@ struct GpuSieveWorkspace {
         ok &= alloc(&d_win_cand, 1);
         ok &= alloc(&d_H_detail, 1);
 
+        oz_ph_pad = ((n_hstat + 15) / 16) * 16;
+        oz_cands_pad = ((M_max + 15) / 16) * 16 + 16;
+        oz_photons_sliced = false;
+        oz_map32 = make_ozaki_map32();
+        ok &= alloc(&d_oz_S_i8, static_cast<size_t>(5) * oz_ph_pad * 32);
+        ok &= alloc(&d_oz_P_i8, static_cast<size_t>(5) * oz_cands_pad * 32);
+        ok &= alloc(&d_oz_p0,   oz_cands_pad);
+
         if (prep_batch > 0) {
             ok &= alloc(&d_pool_120, n_hstat);
             ok &= alloc(&d_fixed_subset, kSieveDim);
@@ -1308,6 +1327,7 @@ struct GpuSieveWorkspace {
         fre(d_U); fre(d_UF); fre(d_S_hstat); fre(d_w_hstat_base); fre(d_w_hstat); fre(d_h_norm);
         fre(d_phys_cands); fre(d_n_phys); fre(d_H_out);
         fre(d_topk_cands); fre(d_topk_H); fre(d_n_topk); fre(d_win_cand); fre(d_H_detail);
+        fre(d_oz_S_i8); fre(d_oz_P_i8); fre(d_oz_p0);
         fre(d_pool_120); fre(d_fixed_subset); fre(d_gh_pref);
         fre(d_prep_scratch); fre(d_prep_slots);
     }
@@ -1531,8 +1551,22 @@ inline bool run_gpu_pump_sieve_device_core(
     out.best_H = 0.0f;
     out.best_db_idx = -1;
     if (h_nphys > 0) {
-        gpu_eval_htest_kernel<<<h_nphys, 128>>>(
-            ws.d_phys_cands, ws.d_n_phys, ws.M_max, ws.d_S_hstat, ws.d_w_hstat, n_hstat, ws.d_h_norm, ws.d_H_out);
+        if (fcfg.htest_ozaki) {
+            if (!ws.oz_photons_sliced) {
+                gpu_ozaki32_slice_photons_kernel<<<(ws.oz_ph_pad + 127) / 128, 128>>>(
+                    ws.d_S_hstat, n_hstat, ws.oz_ph_pad, ws.oz_map32, ws.d_oz_S_i8);
+                ws.oz_photons_sliced = true;
+            }
+            int n_c_pad = ((h_nphys + 15) / 16) * 16;
+            gpu_ozaki32_slice_cands_kernel<<<(n_c_pad + 255) / 256, 256>>>(
+                ws.d_phys_cands, h_nphys, n_c_pad, ws.oz_map32, ws.d_oz_P_i8, ws.d_oz_p0);
+            gpu_ozaki32_htest_imma_kernel<<<n_c_pad / 16, 128>>>(
+                ws.d_oz_P_i8, ws.d_oz_p0, h_nphys, n_c_pad,
+                ws.d_oz_S_i8, ws.d_w_hstat, n_hstat, ws.oz_ph_pad, ws.d_h_norm, ws.d_H_out);
+        } else {
+            gpu_eval_htest_kernel<<<h_nphys, 128>>>(
+                ws.d_phys_cands, ws.d_n_phys, ws.M_max, ws.d_S_hstat, ws.d_w_hstat, n_hstat, ws.d_h_norm, ws.d_H_out);
+        }
 
         int want_k = fcfg.polish ? kPolishTopK : 1;
         gpu_select_topk_htest_kernel<<<1, 256>>>(

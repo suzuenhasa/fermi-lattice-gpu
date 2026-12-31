@@ -557,7 +557,9 @@ __global__ void gpu_prepare_lattice_batch_kernel(
     int bkz_beta, int bkz_tours,
     const float* __restrict__ d_gh_pref,  // [81]
     GpuPrepScratch* __restrict__ d_scratch_all,
-    GpuPreparedSlot* __restrict__ d_out_slots)
+    GpuPreparedSlot* __restrict__ d_out_slots,
+    const float* __restrict__ d_w_base = nullptr,
+    int use_ellipsoid = 0)
 {
     const int bidx = blockIdx.x;
     if (bidx >= n_batch) return;
@@ -569,17 +571,44 @@ __global__ void gpu_prepare_lattice_batch_kernel(
     GpuPreparedSlot* out = d_out_slots + bidx;
 
     __shared__ f96   s_red96[8];
-    __shared__ int   s_sub[128];
+    __shared__ int   s_sub[256];
+    __shared__ float s_key[256];
+    __shared__ float s_alpha_ph[kDim];
     __shared__ f96   s_RW[kParams][kParams];   // 400 B
     __shared__ f96   s_v[kPrepRows];           // 1,360 B
     __shared__ f96   s_beta;
     __shared__ f96   s_alpha;
     __shared__ int   s_col_exp[kParams];
 
-    // 1. Subset selection (80 of pool_n)
+    // 1. Subset selection (80 of pool_n) + optional anisotropic probability-weighted ellipsoid scaling!
     if (tid == 0) {
         if (use_fixed_for_t0 && t_global == 0 && d_fixed_sub != nullptr) {
             for (int i = 0; i < kDim; ++i) s_sub[i] = d_fixed_sub[i];
+        } else if (use_ellipsoid && d_w_base != nullptr) {
+            int p_len = min(256, max(kDim, pool_n));
+            uint64_t rng = seed ^ 0xA5A5F0F012345678ULL;
+            for (int i = 0; i < p_len; ++i) {
+                int idx = d_pool[i];
+                float wi = fmaxf(0.05f, fminf(0.999f, d_w_base[idx]));
+                float wt = (wi * wi) * (wi * wi); // Efraimidis-Spirakis w_i^4 weighted sampling
+                uint64_t r = prep_splitmix64(rng);
+                float u = fmaxf(1e-7f, fminf(1.0f - 1e-7f, static_cast<float>(r & 0xffffffULL) * (1.0f / 16777216.0f)));
+                s_sub[i] = idx;
+                s_key[i] = logf(-logf(u)) / wt;
+            }
+            for (int i = 0; i < kDim; ++i) {
+                int best = i;
+                for (int j = i + 1; j < p_len; ++j) {
+                    if (s_key[j] < s_key[best]) best = j;
+                }
+                int ti = s_sub[i]; s_sub[i] = s_sub[best]; s_sub[best] = ti;
+                float tk = s_key[i]; s_key[i] = s_key[best]; s_key[best] = tk;
+            }
+            for (int i = 1; i < kDim; ++i) {
+                int key = s_sub[i], j = i - 1;
+                while (j >= 0 && s_sub[j] > key) { s_sub[j + 1] = s_sub[j]; --j; }
+                s_sub[j + 1] = key;
+            }
         } else {
             int p_len = min(128, pool_n);
             for (int i = 0; i < p_len; ++i) s_sub[i] = d_pool[i];
@@ -596,16 +625,42 @@ __global__ void gpu_prepare_lattice_batch_kernel(
                 s_sub[j + 1] = key;
             }
         }
+
+        if (use_ellipsoid && d_w_base != nullptr) {
+            float tmp_w[kDim];
+            for (int i = 0; i < kDim; ++i) tmp_w[i] = d_w_base[s_sub[i]];
+            for (int i = 1; i < kDim; ++i) {
+                float kw = tmp_w[i]; int j = i - 1;
+                while (j >= 0 && tmp_w[j] > kw) { tmp_w[j + 1] = tmp_w[j]; --j; }
+                tmp_w[j + 1] = kw;
+            }
+            float w_slack_cut = tmp_w[16];
+            float log_sum = 0.0f;
+            for (int i = 0; i < kDim; ++i) {
+                float wi = fmaxf(0.02f, fminf(0.999f, d_w_base[s_sub[i]]));
+                float var_i = wi * (0.08f * 0.08f) + (1.0f - wi) * (1.0f / 12.0f);
+                float a = rsqrtf(var_i);
+                if (wi <= w_slack_cut) a *= 0.45f; // slack axes absorb <=16 outliers on noisy fields
+                s_alpha_ph[i] = a;
+                log_sum += logf(a);
+            }
+            float inv_gm = expf(-log_sum / static_cast<float>(kDim));
+            for (int i = 0; i < kDim; ++i) s_alpha_ph[i] *= inv_gm;
+        } else {
+            for (int i = 0; i < kDim; ++i) s_alpha_ph[i] = 1.0f;
+        }
     }
     __syncthreads();
     if (tid < kDim) out->subset_idx[tid] = s_sub[tid];
 
-    // 2. Load WT (85 x 5) and apply exact power-of-2 column scaling!
+    // 2. Load WT (85 x 5) and apply ellipsoid row scaling + exact power-of-2 column scaling!
     if (tid < kDim) {
         int col = s_sub[tid];
+        float ai = s_alpha_ph[tid];
         #pragma unroll
         for (int p = 0; p < kParams; ++p) {
-            sc->WT[tid * kParams + p] = f96_from_f72(d_S_hstat[p * n_hstat + col]);
+            f96 sv = f96_from_f72(d_S_hstat[p * n_hstat + col]);
+            sc->WT[tid * kParams + p] = use_ellipsoid ? f96_mul_f(sv, ai) : sv;
         }
     } else if (tid < kPrepRows) {
         int p_row = tid - kDim;
@@ -717,28 +772,35 @@ __global__ void gpu_prepare_lattice_batch_kernel(
 
     // Back-substitute fit96[80 x 5] (80 threads in parallel!) and undo power-of-2 column scaling!
     if (tid < kDim) {
+        float ai = s_alpha_ph[tid];
         f96 y0, y1, y2, y3, y4;
         y4 = f96_div(sc->QW[tid * kParams + 4], s_RW[4][4]);
         y3 = f96_div(f96_sub(sc->QW[tid * kParams + 3], f96_mul(s_RW[3][4], y4)), s_RW[3][3]);
         y2 = f96_div(f96_sub(f96_sub(sc->QW[tid * kParams + 2], f96_mul(s_RW[2][4], y4)), f96_mul(s_RW[2][3], y3)), s_RW[2][2]);
         y1 = f96_div(f96_sub(f96_sub(f96_sub(sc->QW[tid * kParams + 1], f96_mul(s_RW[1][4], y4)), f96_mul(s_RW[1][3], y3)), f96_mul(s_RW[1][2], y2)), s_RW[1][1]);
         y0 = f96_div(f96_sub(f96_sub(f96_sub(f96_sub(sc->QW[tid * kParams + 0], f96_mul(s_RW[0][4], y4)), f96_mul(s_RW[0][3], y3)), f96_mul(s_RW[0][2], y2)), f96_mul(s_RW[0][1], y1)), s_RW[0][0]);
-        sc->fit96[tid * kParams + 0] = f96_ldexp(y0, -s_col_exp[0]);
-        sc->fit96[tid * kParams + 1] = f96_ldexp(y1, -s_col_exp[1]);
-        sc->fit96[tid * kParams + 2] = f96_ldexp(y2, -s_col_exp[2]);
-        sc->fit96[tid * kParams + 3] = f96_ldexp(y3, -s_col_exp[3]);
-        sc->fit96[tid * kParams + 4] = f96_ldexp(y4, -s_col_exp[4]);
+        f96 f0 = f96_ldexp(y0, -s_col_exp[0]);
+        f96 f1 = f96_ldexp(y1, -s_col_exp[1]);
+        f96 f2 = f96_ldexp(y2, -s_col_exp[2]);
+        f96 f3 = f96_ldexp(y3, -s_col_exp[3]);
+        f96 f4 = f96_ldexp(y4, -s_col_exp[4]);
+        sc->fit96[tid * kParams + 0] = use_ellipsoid ? f96_mul_f(f0, ai) : f0;
+        sc->fit96[tid * kParams + 1] = use_ellipsoid ? f96_mul_f(f1, ai) : f1;
+        sc->fit96[tid * kParams + 2] = use_ellipsoid ? f96_mul_f(f2, ai) : f2;
+        sc->fit96[tid * kParams + 3] = use_ellipsoid ? f96_mul_f(f3, ai) : f3;
+        sc->fit96[tid * kParams + 4] = use_ellipsoid ? f96_mul_f(f4, ai) : f4;
     }
     __syncthreads();
 
-    // 3. Build PT (85 x 80): PT[r, c] = QW[r,:] . QW[c,:] - delta_{r,c}
+    // 3. Build PT (85 x 80): PT[r, c] = (QW[r,:] . QW[c,:] - delta_{r,c}) * alpha_c
     if (tid < kDim) {
+        float ai = s_alpha_ph[tid];
         for (int r = 0; r < kPrepRows; ++r) {
             f96 dot = f96_zero();
             #pragma unroll
             for (int p = 0; p < kParams; ++p) dot = f96_add(dot, f96_mul(sc->QW[r * kParams + p], sc->QW[tid * kParams + p]));
             if (r == tid) dot = f96_sub(dot, f96_from_f(1.0f));
-            sc->PT[r * kDim + tid] = dot;
+            sc->PT[r * kDim + tid] = use_ellipsoid ? f96_mul_f(dot, ai) : dot;
         }
     }
     __syncthreads();
