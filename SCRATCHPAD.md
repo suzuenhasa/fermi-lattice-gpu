@@ -126,8 +126,6 @@ Using [`scripts/benchmark_paired_calibration.py`](scripts/benchmark_paired_calib
 
 ## 4. Double-Peak Spin Identification & Directional Holdout Validation (`v1`, `v2`, `v3` + Stress Tests)
 
-Standalone 8-page methods writeup: [**`paper/fermi-spin-methods.pdf`**](paper/fermi-spin-methods.pdf) (source [`paper/fermi-spin-methods.tex`](paper/fermi-spin-methods.tex), figures [`paper/figs/`](paper/figs/)).
-
 ### 4.1 Prospective Blind Odd-Harmonic Spin-ID (`v1`, `36` cases)
 
 Run via [`scripts/benchmark_prospective_odd_spin.py`](scripts/benchmark_prospective_odd_spin.py) on `4× RTX 5090` (`305.8 s`, `29/36` locks, `max |ΔH| = 0.000206`; [`results/prospective_odd_spin_benchmark.json`](results/prospective_odd_spin_benchmark.json), [`scripts/check_prospective_summary.py`](scripts/check_prospective_summary.py)):

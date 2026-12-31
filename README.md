@@ -100,7 +100,7 @@ Using 18.4 years of Pass 8 (`P8R3_SOURCE_V3`) *Fermi*-LAT data (GTI-clean `FT1 �
 | **Short-Window W2/W4 & `ILT J0039`** | *(subset)* | `34` / `10,200` | `4× RTX 5090` | `0` crossings across `3.68-yr` windows & `ILT J003904.45+625711.4` (`max H = 45.65`) |
 | **Cumulative Total** | **`134`** | **`176` / `52,374`** | — | **`2` known pulsar recoveries · `0` false lock-ons** |
 
-Historical engine benchmarks, synthetic injection-recovery calibrations, `PSR J0534+5945` timing checks, and double-peak spin-identification notes are archived in [**`SCRATCHPAD.md`**](SCRATCHPAD.md) (standalone spin-ID writeup in [`paper/fermi-spin-methods.pdf`](paper/fermi-spin-methods.pdf)).
+Historical engine benchmarks, synthetic injection-recovery calibrations, `PSR J0534+5945` timing checks, and double-peak spin-identification notes are archived in [**`SCRATCHPAD.md`**](SCRATCHPAD.md).
 
 ## License
 
