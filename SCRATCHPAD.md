@@ -157,3 +157,17 @@ Pre-registered at immutable git commit **`b977224`** (`2026-12-28T23:31:15Z`, [`
   - **S2 (Coherent half-spin exposure modulation):** Safe through `ε ≤ 0.05` (`0%` joint false confirmations), breaks down at `ε = 0.10–0.35` (`0.5%`, `34.4%`, `92.8%`). Real Fermi-LAT timestamps are white noise across `1–500 Hz` (`mean Z²_1 = 1.92–2.06`) but reach `0.087–0.176` at the 53.4-day spacecraft precession period.
   - **S3 (Same-parity event pairs):** Inflates Stage-1 `T²_odd` `23×` (`2.34%`) at `ρ = 0.50`, demonstrating why event deduplication is mandatory.
   - **S4 (Timing drift — rank-interleaved vs chronological holdout):** Under a `0.10`-cycle linear drift over 18.4 yr (`J1823`, `0.48`, `κ = 25`), chronological directional power drops `83.6% → 5.9%` (inverting to `E[Z] = −0.61` at `0.25` cyc) while **rank-interleaved `confirm_odd500` retains `32.3%` (`E[Z] = +2.64`, `5.5×` higher)** and stays positive (`+1.30`) at `0.25` cyc.
+
+---
+
+## 5. v2 Pure-GPU End-to-End Engine (`f96` Basis Prep + Zero-Roundtrip Sieve + 4D Polish)
+
+Benchmarked on local `NVIDIA GeForce RTX 2070` (`36 SMs`, `8 GB VRAM`, `sm_75`, `FP64_OPS = 0`, `compute-sanitizer --tool memcheck = 0 errors`) via [`scripts/benchmark_engine_v2.py`](scripts/benchmark_engine_v2.py) ([`results/engine_v2_benchmark.json`](results/engine_v2_benchmark.json)):
+
+- **100% Pure-GPU Multi-SM Basis Prep (`src/gpu_lattice_prep.cuh`, `--prep gpu`):** Power-of-2 column-scaled `85 × 5` + column-parallel `85 × 80` Householder QR in 4-limb FP32 (`f96`), `2^32`-scaled subnormal-free Stage-1 `f96` LLL + `128`-bit integer `U128`, Stage-2 `f72` LLL, and bank-conflict-free shared-memory 128-thread parallel-subtree `BKZ-24`. Scales across RTX 2070 SMs from `2,692.6 ms` (`1` SM) → `713.1 ms/trial` (`4` SMs) → `363.2 ms/trial` (`8` SMs) → `166.6 ms/trial` (`18` SMs) → **`104.5 ms/trial` (`36` SMs, `25.8×` scaling; `874.9–904.3 ms/trial` total end-to-end wall time with zero CPU worker threads)**.
+- **Zero-Roundtrip Device-Controlled Sieve (`src/gpu_sieve.cuh`):** Eliminated all 4 per-round D2H `cudaMemcpy` syncs via `SieveDeviceCtrl`, cut `d_htab` rebuilds `18×` (verifying `n2 < target_n2` prior to `atomicCAS`), zero-sliced `cublasGemmEx`, and switched to 4-warp `128`-thread `WMMA` (`9` exact waves), dropping RTX 2070 sieve latency from `1,155 ms` (`1.01–1.49 s`) down to **`691–833 ms` (`~1.5×–1.7×` faster)**.
+- **Precision & Bugfix Verifications (`src/gpu_htest.cuh`, `src/lattice_prep.cpp`, `src/fermi_lattice.cu`):**
+  - Exact recovery parity between `--prep gpu` (`f96`) and `--prep cpu` (`__float128`) on `PSR J0534+5945` (`H = 201.511230`, `|ΔH| = 0.000014` vs 52-digit Decimal; `H = 203.550415` with `--polish`) and `PSR J1622-7204` (`H = 127.209503 == 127.209503`, `|ΔH| = 0.000010`; `H = 136.056793` with `--polish`), plus `|ΔH| ≤ 0.000012` at `9,840.12 Hz` and `|F₁| = 2.5 × 10⁻¹¹ Hz/s`.
+  - Isotropic `cos(DEC0)` RA prior rescued a `618.42 Hz` MSP `4.5'` East at `DEC = -78.0°` (`0/6` locked under `--legacy-ra-prior`, `max H = 29.67` → **locked in 2 trials at `H = 1,949.94`**).
+  - C++ `--mjd-min / --mjd-max` midpoint recentering (`58042.8 → 56800.029 MJD`) locked on trial 1 (`H = 457.2910`, `|ΔH| = 0.000020`).
+  - Note on `--polish` during blind surveys: sub-grid 4D coordinate polish lifts raw null maxima on `J1814+3134` (`8` trials) from `H = 31.83` to `50.76`, so raw lattice scoring (`--no-polish`, default) is preserved for the `H >= 75` blind lock threshold while `--polish` is provided for post-candidate refinement.

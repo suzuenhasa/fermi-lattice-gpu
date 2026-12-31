@@ -40,6 +40,7 @@ bool load_fermi_bary_bin(const std::string& path, FermiBaryData& d,
     for (int i = 0; i < d.n_total; ++i) {
         if (d.mjds[i] >= mjd_min && d.mjds[i] <= mjd_max) ord.push_back(i);
     }
+    const bool is_windowed = (static_cast<int>(ord.size()) < d.n_total) || (mjd_min > 0.0) || (mjd_max < 1e8);
     int hn = std::min(hstat_n, static_cast<int>(ord.size()));
     if (hn < kDim + 20) {
         std::fprintf(stderr, "[prep] Too few photons (%d) in MJD [%.1f, %.1f]\n", hn, mjd_min, mjd_max);
@@ -61,6 +62,26 @@ bool load_fermi_bary_bin(const std::string& path, FermiBaryData& d,
         d.h_mjds[i] = d.mjds[src];
         for (int p = 0; p < kParams; ++p)
             d.h_S[p * hn + i] = d.S_all[p * d.n_total + src];
+    }
+
+    // When a sub-window [mjd_min, mjd_max] is requested via CLI, recenter PEPOCH and S[1..2]
+    // to the selected window midpoint so prior decorrelation (arXiv:2611.26425 Eq. 2) stays exact!
+    if (is_windowed && hn > 0) {
+        double w_min = d.h_mjds[0];
+        double w_max = d.h_mjds[0];
+        for (int i = 1; i < hn; ++i) {
+            if (d.h_mjds[i] < w_min) w_min = d.h_mjds[i];
+            if (d.h_mjds[i] > w_max) w_max = d.h_mjds[i];
+        }
+        double new_epoch = 0.5 * (w_min + w_max);
+        double dt = (new_epoch - d.epoch_mjd) * 86400.0;
+        for (int i = 0; i < hn; ++i) {
+            double s1 = d.h_S[1 * hn + i];
+            double s2 = d.h_S[2 * hn + i];
+            d.h_S[1 * hn + i] = s1 - dt;
+            d.h_S[2 * hn + i] = s2 - s1 * dt + 0.5 * dt * dt;
+        }
+        d.epoch_mjd = new_epoch;
     }
 
     int pn = std::min(pool_n, hn);

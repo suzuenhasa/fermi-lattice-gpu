@@ -6,9 +6,9 @@ Pure-CUDA Tensor-Core implementation of lattice-based blind gamma-ray pulsar sea
 
 ## How It Works
 
-- **`__float128` QR & LLL/BKZ-24 Basis Prep (`src/lattice_prep.cpp`):** Builds the `(n + 5) × 5` spin-down/astrometry design block (`n = 80` photons), extracts the exact lattice generator via `__float128` Householder QR, and runs 2-stage LLL (`δ = 0.75 → 0.99`) + `BKZ-24` overlapped with GPU execution.
-- **Dual-Tensor-Core `BGJ1` + Fused `3-Sieve` (`src/gpu_sieve.cuh`):** Progressive GPU pump-up from `l = 42 → 1` (`dim = 79`) + Babai lift `1 → 0` using FP16 `cublasGemmEx` bucketing and in-SMEM `WMMA` (`16×16×16`) 2- and 3-reductions (`FP64_OPS = 0` in SASS).
-- **72-Bit Pure-FP32 (`f72`) Weighted `H`-Statistic (`src/gpu_htest.cuh`, `src/df64.cuh`):** Recovers `[phi0, F0, F1, F0·dRA, F0·dDEC]` in 3-limb FP32 straight from `__float128` `UF` and evaluates the held-out 5-harmonic weighted `H`-test on top-1,000 photons (`FP64_OPS = 0`, `≤ 1.46 × 10⁻⁶` relative parity vs exact CPU folding up to `9.8 kHz`).
+- **100% Pure-GPU 96-Bit (`f96`) Batched Basis Prep (`src/gpu_lattice_prep.cuh`, default `--prep gpu`):** Power-of-2 column-scaled `85 × 5` + column-parallel `85 × 80` Householder QR in 4-limb pure-FP32 (`f96`, `FP64_OPS = 0`), 2-stage LLL (`δ = 0.75` in `f96` + `128-bit` integer `U128`, `δ = 0.99` in `f72`), and 128-thread parallel-subtree `BKZ-24` across all GPU SMs (`--prep cpu` retains async `__float128` host prep for parity audits).
+- **Zero-Roundtrip Dual-Tensor-Core `BGJ1` + Fused `3-Sieve` (`src/gpu_sieve.cuh`):** Device-resident `SieveDeviceCtrl` round loop (`~150` status checks/trial vs `~3,200` D2H syncs), once-per-level `d_htab` rebuild, zero-sliced FP16 `cublasGemmEx` bucketing, and 4-warp in-SMEM `WMMA` (`16×16×16`) 2- and 3-reductions (`FP64_OPS = 0` in SASS).
+- **72-Bit Pure-FP32 (`f72`) Weighted `H`-Statistic & Optional 4D Polish (`src/gpu_htest.cuh`, `src/df64.cuh`):** Enforces isotropic `cos(DEC0)` sky priors + physical `[min_f, max_f]` and celestial-sphere (`|DEC| <= 90°`, `|dSky| <= max_sky_deg`) prefiltering, evaluates full `f72` phase reduction on both `F0·t` and `0.5·F1·t²`, and supports optional top-16 sub-grid 4D GPU polish (`--polish`, `≤ 1.46 × 10⁻⁶` relative parity vs 52-digit Decimal CPU up to `9.84 kHz`).
 
 ## Timing Benchmarks & Validation
 
@@ -16,9 +16,10 @@ Validated against the *PRL* Supplemental Material search dataset for `PSR J1622-
 
 | Setup | Time / 80-ph Trial | Full 300-Trial Target | `PSR J1622-7204` Recovery (`F0`, `H₅`) |
 |---|---:|---:|---|
-| *PRL* CPU `G6K` (1 core, `DB = 318k`) | `90 – 300 s` | `7.5 – 25 CPU hr` | `260.89620807070 Hz`, `H = 231.39` |
-| **RTX 2070** (`sm_75`, `DB = 65k`) | **`~1.15 – 1.23 s`** | **`~6.0 min`** | `260.89620807069 Hz`, `H = 231.63` |
-| **RTX 5090** (`sm_120`, `DB = 65k`) | **`287 ms` sieve (`290 ms` wall)** | **`86.9 s`** (`60` targets in `22.6 min` on `4× 5090`) | `FP64_OPS = 0`, `memcheck = 0` |
+| *PRL* CPU `G6K` (1 core, `DB = 318k`) | `90 – 300 s` | `7.5 – 25 CPU hr` | `260.89620807070 Hz`, `H = 231.39` (all-1k) |
+| **RTX 2070 v1** (`sm_75`, `DB = 65k`, 4-thread CPU prep) | `1,155 ms` sieve (`~1.20 s` wall) | `~6.0 min` | `260.89620807069 Hz`, `H = 231.63` (all-1k) |
+| **RTX 2070 v2 Pure-GPU** (`sm_75`, `DB = 65k`, 36-SM `f96` prep) | **`748 – 771 ms` sieve (`875 – 904 ms` wall)** | **`~4.4 min`** (`0` CPU threads) | `260.89620807070 Hz`, `H = 127.21` held-out (`136.06` `--polish`) |
+| **RTX 5090** (`sm_120`, `DB = 65k`, v1 sweep) | **`287 ms` sieve (`290 ms` wall)** | **`86.9 s`** (`60` targets in `22.6 min` on `4× 5090`) | `FP64_OPS = 0`, `memcheck = 0` |
 
 ## Blind Survey Summary (`134` Unassociated `FL16Y` Targets)
 
@@ -32,7 +33,7 @@ Using 18.4 years of Pass 8 (`P8R3_SOURCE_V3`) *Fermi*-LAT data (GTI-clean `FT1 �
 | **Short-Window W2/W4 & `ILT J0039`** | *(subset)* | `34` / `10,200` | `4× RTX 5090` | `0` crossings across `3.68-yr` windows & radio-centered `ILT J003904.45+625711.4` (`max H = 45.65`) |
 | **Cumulative Total** | **`134`** | **`176` / `52,374`** | — | **`2` known pulsar recoveries · `0` false lock-ons** |
 
-Detailed survey logs, synthetic injection-and-recovery sensitivity benchmarks, `PSR J0534+5945` timing verification, short-window calibrations, and v1–v3 double-peak spin-identification benchmarks are archived in [**`SCRATCHPAD.md`**](SCRATCHPAD.md) (with the standalone 8-page spin-ID methods writeup in [`paper/fermi-spin-methods.pdf`](paper/fermi-spin-methods.pdf)).
+Detailed survey logs, synthetic injection-and-recovery sensitivity benchmarks, `PSR J0534+5945` timing verification, short-window calibrations, v1–v3 double-peak spin-identification benchmarks, and the v2 pure-GPU engine benchmark ([`results/engine_v2_benchmark.json`](results/engine_v2_benchmark.json)) are archived in [**`SCRATCHPAD.md`**](SCRATCHPAD.md) (with the standalone 8-page spin-ID methods writeup in [`paper/fermi-spin-methods.pdf`](paper/fermi-spin-methods.pdf)).
 
 ## Build, Verify & Run
 
@@ -41,17 +42,20 @@ Detailed survey logs, synthetic injection-and-recovery sensitivity benchmarks, `
 #    deterministic PSR J0534+5945 GPU recovery, GTI/window/quadratic unit tests, and K=2 PAR refold
 bash verify_repro.sh
 
-# 2. Run a 300-trial blind held-out search on a prepared barycentered photon binary
+# 2. Run a 300-trial 100% pure-GPU blind held-out search (--prep gpu is default; add --polish for 4D sub-grid refine)
 ./fermi-lattice-gpu \
   --input results/J0533+5945_bary.bin \
-  --trials 300 --seed 1000 --db-size 65536 --heldout \
+  --prep gpu --trials 300 --seed 1000 --db-size 65536 --heldout \
   --sigma-f 350 --sigma-fdot 1e-14 --sigma-pos 0.06 --h-thresh 75 \
   --out-json out.json
 
-# 3. Prepare a new Fermi-LAT target from FT1/FT2 FITS files (with optional --window-mjd or --override-pos)
+# 3. Reproduce v2 speed, multi-SM scaling, 52-digit Decimal parity & bugfix benchmark suite
+python3 scripts/benchmark_engine_v2.py
+
+# 4. Prepare a new Fermi-LAT target from FT1/FT2 FITS files (with optional --window-mjd or --override-pos)
 python3 scripts/prep_fermi_target.py --help
 
-# 4. Verify PSR J0534+5945 timing fit & refold primary K=2 .par
+# 5. Verify PSR J0534+5945 timing fit & refold primary K=2 .par
 python3 scripts/verify_j0533_pulsar.py --out-par results/J0534_K2_gamma.par
 python3 scripts/check_j0534_par.py --par results/J0534_K2_gamma.par
 ```

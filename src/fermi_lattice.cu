@@ -1,8 +1,9 @@
-// fermi_lattice.cu — Pure-CUDA Tensor-Core Lattice-Based Fermi-LAT Blind Gamma-Ray Pulsar Hunter
+// fermi_lattice.cu — 100% Pure-CUDA End-to-End Tensor-Core Lattice-Based Fermi-LAT Blind Pulsar Hunter
 // Implements & GPU-accelerates Pook-Kolb, Gazith, Clark, Agrell, Zackay & Allen (PRL 137, 211201, Nov 2026).
 
 #include "df64.cuh"
 #include "gpu_htest.cuh"
+#include "gpu_lattice_prep.cuh"
 #include "gpu_sieve.cuh"
 #include "lattice_prep.hpp"
 
@@ -26,7 +27,9 @@ using namespace fermilattice;
 static void print_usage(const char* prog) {
     std::printf(
         "Usage: %s --input <bary.bin> [options]\n"
-        "  --subset-file <txt>  Exact 80 photon indices (e.g. data/seed3434_subset.txt)\n"
+        "  --prep <gpu|cpu>     Basis prep engine: 'gpu' (100%% pure-CUDA f96 batched, default) or 'cpu' (__float128)\n"
+        "  --prep-batch <int>   Concurrent GPU SM blocks per basis-prep batch (default: GPU SM count)\n"
+        "  --subset-file <txt>  Exact 80 photon indices (e.g. results/J0533_verify_subset.txt)\n"
         "  --seed <int>         Starting RNG seed (default: 3434)\n"
         "  --trials <int>       Number of 80-of-pool trials (default: 1)\n"
         "  --pool-size <int>    Top-weighted photon pool to sample 80 from (default: 120)\n"
@@ -35,6 +38,11 @@ static void print_usage(const char* prog) {
         "  --sigma-fdot <float> Spindown prior sigma_fdot in Hz/s (default: 1e-14)\n"
         "  --sigma-pos <float>  Sky-position prior in degrees (default: 0.05)\n"
         "  --min-f <float>      Minimum physical frequency in Hz (default: 0.000176)\n"
+        "  --max-f <float>      Maximum physical frequency in Hz (default: 5000.0, 0=unlimited)\n"
+        "  --max-sky-deg <flt>  Maximum angular sky offset from ROI center in deg (default: 2.5, <0=disable)\n"
+        "  --polish             Enable sub-grid 4D GPU H-test polish on top-16 candidates (~0.3 ms/trial)\n"
+        "  --no-polish          Disable sub-grid polish (default: raw lattice points)\n"
+        "  --legacy-ra-prior    Use legacy unscaled RA prior (omits 1/cos(DEC0) isotropic sky factor)\n"
         "  --db-size <int>      Max GPU sieve database size (default: 65536)\n"
         "  --l-start <int>      Starting pump-up index l (default: 42 -> dim=38)\n"
         "  --l-stop <int>       Stop sieve index l (default: 1 -> dim=79, auto-dedupes b0=0.1)\n"
@@ -42,7 +50,7 @@ static void print_usage(const char* prog) {
         "  --bkz-tours <int>    BKZ tours (default: 6)\n"
         "  --h-thresh <float>   Stop early when H >= threshold (default: 150.0)\n"
         "  --heldout            Evaluate unbiased H-test excluding the 80 lattice photons\n"
-        "  --prefetch <int>     Parallel CPU lattice prep threads ahead of GPU (default: 4)\n"
+        "  --prefetch <int>     Parallel CPU lattice prep threads when --prep cpu (default: 4)\n"
         "  --out-json <path>    Write JSON summary record for this target run\n"
         "  --eval-params <csv>  Score a single fixed candidate phi0,F0,F1,RA_hr,DEC_deg on GPU and exit\n"
         "  --mjd-min <float>    Minimum MJD time window (default: 0)\n"
@@ -56,25 +64,31 @@ int main(int argc, char** argv) {
     std::string subset_file;
     std::string out_json;
     std::string eval_params_str;
+    std::string prep_mode = "gpu";
     uint64_t seed_start = 3434;
-    int trials    = 1;
-    int pool_size = 120;
-    int hstat_n   = 1000;
-    int db_size   = 65536;
-    int l_start   = 42;
-    int l_stop    = 1;
-    int bkz_beta  = 24;
-    int bkz_tours = 6;
-    int prefetch  = 4;
-    float h_thresh = 150.0f;
-    float min_f    = 0.000176f;
+    int trials     = 1;
+    int pool_size  = 120;
+    int hstat_n    = 1000;
+    int db_size    = 65536;
+    int l_start    = 42;
+    int l_stop     = 1;
+    int bkz_beta   = 24;
+    int bkz_tours  = 6;
+    int prefetch   = 4;
+    int prep_batch = 0; // 0 = auto (GPU SM count)
+    float h_thresh    = 150.0f;
+    float min_f       = 0.000176f;
+    float max_f       = 5000.0f;
+    float max_sky_deg = 2.5f;
     double sigma_f    = 300.0;
     double sigma_fdot = 1e-14;
     double sigma_pos  = 0.05;
     double mjd_min    = 0.0;
     double mjd_max    = 1e9;
-    bool heldout   = false;
-    bool verbose   = false;
+    bool heldout         = false;
+    bool polish          = false;
+    bool legacy_ra_prior = false;
+    bool verbose         = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -82,43 +96,61 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "Missing value for %s\n", nm); std::exit(1); }
             return argv[++i];
         };
-        if (a == "--input")       input_path  = need("--input");
-        else if (a == "--subset-file") subset_file = need("--subset-file");
-        else if (a == "--out-json") out_json  = need("--out-json");
+        if (a == "--input")            input_path      = need("--input");
+        else if (a == "--prep")        prep_mode       = need("--prep");
+        else if (a == "--prep-batch")  prep_batch      = std::atoi(need("--prep-batch"));
+        else if (a == "--subset-file") subset_file     = need("--subset-file");
+        else if (a == "--out-json")    out_json        = need("--out-json");
         else if (a == "--eval-params") eval_params_str = need("--eval-params");
-        else if (a == "--seed")   seed_start  = std::strtoull(need("--seed"), nullptr, 10);
-        else if (a == "--trials") trials      = std::atoi(need("--trials"));
-        else if (a == "--pool-size") pool_size = std::atoi(need("--pool-size"));
-        else if (a == "--hstat-n") hstat_n    = std::atoi(need("--hstat-n"));
-        else if (a == "--sigma-f") sigma_f    = std::strtod(need("--sigma-f"), nullptr);
-        else if (a == "--sigma-fdot") sigma_fdot = std::strtod(need("--sigma-fdot"), nullptr);
-        else if (a == "--sigma-pos") sigma_pos = std::strtod(need("--sigma-pos"), nullptr);
-        else if (a == "--min-f")  min_f       = std::strtof(need("--min-f"), nullptr);
-        else if (a == "--db-size") db_size    = std::atoi(need("--db-size"));
-        else if (a == "--l-start") l_start    = std::atoi(need("--l-start"));
-        else if (a == "--l-stop")  l_stop     = std::atoi(need("--l-stop"));
-        else if (a == "--bkz")     bkz_beta   = std::atoi(need("--bkz"));
-        else if (a == "--bkz-tours") bkz_tours = std::atoi(need("--bkz-tours"));
-        else if (a == "--prefetch") prefetch  = std::max(1, std::atoi(need("--prefetch")));
-        else if (a == "--h-thresh") h_thresh  = std::strtof(need("--h-thresh"), nullptr);
-        else if (a == "--mjd-min") mjd_min    = std::strtod(need("--mjd-min"), nullptr);
-        else if (a == "--mjd-max") mjd_max    = std::strtod(need("--mjd-max"), nullptr);
-        else if (a == "--heldout") heldout    = true;
-        else if (a == "--verbose") verbose    = true;
+        else if (a == "--seed")        seed_start      = std::strtoull(need("--seed"), nullptr, 10);
+        else if (a == "--trials")      trials          = std::atoi(need("--trials"));
+        else if (a == "--pool-size")   pool_size       = std::atoi(need("--pool-size"));
+        else if (a == "--hstat-n")     hstat_n         = std::atoi(need("--hstat-n"));
+        else if (a == "--sigma-f")     sigma_f         = std::strtod(need("--sigma-f"), nullptr);
+        else if (a == "--sigma-fdot")  sigma_fdot      = std::strtod(need("--sigma-fdot"), nullptr);
+        else if (a == "--sigma-pos")   sigma_pos       = std::strtod(need("--sigma-pos"), nullptr);
+        else if (a == "--min-f")       min_f           = std::strtof(need("--min-f"), nullptr);
+        else if (a == "--max-f")       max_f           = std::strtof(need("--max-f"), nullptr);
+        else if (a == "--max-sky-deg") max_sky_deg     = std::strtof(need("--max-sky-deg"), nullptr);
+        else if (a == "--db-size")     db_size         = std::atoi(need("--db-size"));
+        else if (a == "--l-start")     l_start         = std::atoi(need("--l-start"));
+        else if (a == "--l-stop")      l_stop          = std::atoi(need("--l-stop"));
+        else if (a == "--bkz")         bkz_beta        = std::atoi(need("--bkz"));
+        else if (a == "--bkz-tours")   bkz_tours       = std::atoi(need("--bkz-tours"));
+        else if (a == "--prefetch")    prefetch        = std::max(1, std::atoi(need("--prefetch")));
+        else if (a == "--h-thresh")    h_thresh        = std::strtof(need("--h-thresh"), nullptr);
+        else if (a == "--mjd-min")     mjd_min         = std::strtod(need("--mjd-min"), nullptr);
+        else if (a == "--mjd-max")     mjd_max         = std::strtod(need("--mjd-max"), nullptr);
+        else if (a == "--heldout")     heldout         = true;
+        else if (a == "--polish")      polish          = true;
+        else if (a == "--no-polish")   polish          = false;
+        else if (a == "--legacy-ra-prior") legacy_ra_prior = true;
+        else if (a == "--verbose")     verbose         = true;
         else { print_usage(argv[0]); return 1; }
     }
-    if (input_path.empty()) { print_usage(argv[0]); return 1; }
+    if (input_path.empty() || (prep_mode != "gpu" && prep_mode != "cpu")) {
+        print_usage(argv[0]);
+        return 1;
+    }
 
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);
+    const bool use_gpu_prep = (prep_mode == "gpu") && eval_params_str.empty();
+    const int eff_prep_batch = use_gpu_prep
+        ? std::max(1, std::min(trials, (prep_batch > 0 ? prep_batch : prop.multiProcessorCount)))
+        : 0;
+
     std::printf("===========================================================================\n");
     std::printf("  fermi-lattice-gpu — Pure-CUDA Tensor-Core Fermi-LAT Blind Pulsar Hunter\n");
     std::printf("  GPU: %s (%d SMs, %.0f MB VRAM, sm_%d%d) | FP64_OPS = 0\n",
                 prop.name, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0 * 1024.0),
                 prop.major, prop.minor);
-    std::printf("  Method: arXiv:2611.26425 | DB=%d | l=%d->%d | BKZ-%d | sf=%.1fHz sfd=%.1e pos=%.3fd%s\n",
+    std::printf("  Prep: %s%s | DB=%d | l=%d->%d | BKZ-%d | sf=%.1fHz sfd=%.1e pos=%.3fd%s%s\n",
+                use_gpu_prep ? "PURE-GPU f96" : "CPU __float128",
+                use_gpu_prep ? (" (batch=" + std::to_string(eff_prep_batch) + ")").c_str() : "",
                 db_size, l_start, l_stop, bkz_beta, sigma_f, sigma_fdot, sigma_pos,
-                heldout ? " | HELDOUT-H" : "");
+                heldout ? " | HELDOUT-H" : "",
+                polish ? " | 4D-POLISH" : "");
     std::printf("===========================================================================\n");
 
     FermiBaryData data;
@@ -127,24 +159,34 @@ int main(int argc, char** argv) {
                 data.n_total, data.n_hstat, data.pool_120.size(),
                 data.alpha0_hr, data.delta0_deg, data.epoch_mjd);
 
-    // Pre-upload top-1000 H-test photon S matrix (in exact 72-bit pure-FP32 f72) & weights ONCE to VRAM!
     GpuSieveWorkspace ws;
-    if (!ws.init(db_size, data.n_hstat)) {
+    if (!ws.init(db_size, data.n_hstat, eff_prep_batch)) {
         std::fprintf(stderr, "[gpu] Workspace init failed (OOM or cuBLAS error)\n");
         return 1;
     }
+
     std::vector<f72>   h_S_f72(static_cast<size_t>(5) * data.n_hstat);
     std::vector<float> h_w_f(data.n_hstat);
     double sum_w2 = 0.0;
+    double s_min[5] = {0, 1e99, 1e99, 1e99, 1e99};
+    double s_max[5] = {0, -1e99, -1e99, -1e99, -1e99};
     for (int i = 0; i < data.n_hstat; ++i) {
         h_w_f[i] = static_cast<float>(data.h_weights[i]);
         sum_w2 += data.h_weights[i] * data.h_weights[i];
-        for (int p = 0; p < 5; ++p)
-            h_S_f72[p * data.n_hstat + i] = f72_from_double(data.h_S[p * data.n_hstat + i]);
+        for (int p = 0; p < 5; ++p) {
+            double sv = data.h_S[p * data.n_hstat + i];
+            h_S_f72[p * data.n_hstat + i] = f72_from_double(sv);
+            if (p >= 1) {
+                if (sv < s_min[p]) s_min[p] = sv;
+                if (sv > s_max[p]) s_max[p] = sv;
+            }
+        }
     }
     float h_norm = static_cast<float>(2.0 / sum_w2);
     cudaMemcpy(ws.d_S_hstat, h_S_f72.data(), h_S_f72.size() * sizeof(f72), cudaMemcpyHostToDevice);
+    cudaMemcpy(ws.d_w_hstat_base, h_w_f.data(), h_w_f.size() * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(ws.d_w_hstat, h_w_f.data(), h_w_f.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(ws.d_h_norm, &h_norm, sizeof(float), cudaMemcpyHostToDevice);
 
     std::vector<int> fixed_subset;
     if (!subset_file.empty()) {
@@ -168,24 +210,27 @@ int main(int argc, char** argv) {
             ws.destroy();
             return 1;
         }
-        float h_norm_use = h_norm;
         if (heldout && !fixed_subset.empty()) {
-            std::vector<float> w_ho = h_w_f;
-            double sw2_ho = sum_w2;
-            for (int idx : fixed_subset) {
-                double wi = data.h_weights[idx];
-                sw2_ho -= wi * wi;
-                w_ho[idx] = 0.0f;
-            }
-            h_norm_use = static_cast<float>(2.0 / std::max(1e-6, sw2_ho));
-            cudaMemcpy(ws.d_w_hstat, w_ho.data(), w_ho.size() * sizeof(float), cudaMemcpyHostToDevice);
+            int* d_sub_tmp = nullptr;
+            cudaMalloc(reinterpret_cast<void**>(&d_sub_tmp), kDim * sizeof(int));
+            cudaMemcpy(d_sub_tmp, fixed_subset.data(), kDim * sizeof(int), cudaMemcpyHostToDevice);
+            gpu_build_heldout_weights_kernel<<<1, 256>>>(
+                ws.d_w_hstat_base, data.n_hstat, d_sub_tmp, 1, ws.d_w_hstat, ws.d_h_norm);
+            cudaFree(d_sub_tmp);
         }
         double pvec[5] = {ep_phi0, ep_f0, ep_f1, ep_f0 * (ep_ra - data.alpha0_hr), ep_f0 * (ep_dec - data.delta0_deg)};
         CandidateP c{};
         for (int k = 0; k < 5; ++k) c.p[k] = f72_from_double(pvec[k]);
+        int one_cand = 1;
         cudaMemcpy(ws.d_phys_cands, &c, sizeof(CandidateP), cudaMemcpyHostToDevice);
-        gpu_eval_htest_kernel<<<1, 128>>>(ws.d_phys_cands, 1, ws.d_S_hstat, ws.d_w_hstat, data.n_hstat, h_norm_use, ws.d_H_out);
-        gpu_eval_htest_detail_kernel<<<1, 128>>>(ws.d_phys_cands, ws.d_S_hstat, ws.d_w_hstat, data.n_hstat, h_norm_use, ws.d_H_detail);
+        cudaMemcpy(ws.d_n_phys, &one_cand, sizeof(int), cudaMemcpyHostToDevice);
+        gpu_eval_htest_kernel<<<1, 128>>>(
+            ws.d_phys_cands, ws.d_n_phys, 1, ws.d_S_hstat, ws.d_w_hstat, data.n_hstat, ws.d_h_norm, ws.d_H_out);
+        gpu_select_topk_htest_kernel<<<1, 256>>>(
+            ws.d_phys_cands, ws.d_H_out, ws.d_n_phys, 1, 1, ws.d_topk_cands, ws.d_topk_H, ws.d_n_topk);
+        gpu_eval_best_topk_detail_kernel<<<1, 128>>>(
+            ws.d_topk_cands, ws.d_topk_H, ws.d_n_topk, ws.d_S_hstat, ws.d_w_hstat, data.n_hstat,
+            ws.d_h_norm, ws.d_win_cand, ws.d_H_detail);
         float h_val = 0.0f;
         HTestDetail det{};
         cudaMemcpy(&h_val, ws.d_H_out, sizeof(float), cudaMemcpyDeviceToHost);
@@ -219,33 +264,28 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Isotropic celestial-sphere RA sky prior: dRA_hr = dSky_deg / (15 * cos(DEC0))
+    const double cos_dec = legacy_ra_prior
+        ? 1.0
+        : std::max(0.05, std::cos(data.delta0_deg * 3.14159265358979323846 / 180.0));
+
     SearchPriors priors;
     priors.sigma_f    = sigma_f;
     priors.sigma_fdot = sigma_fdot;
-    priors.sigma_f_da = (sigma_pos / 15.0) * sigma_f;
+    priors.sigma_f_da = (sigma_pos / (15.0 * cos_dec)) * sigma_f;
     priors.sigma_f_dd = sigma_pos * sigma_f;
-    float global_best_H = 0.0f;
 
-    auto make_subset = [&](int t) {
-        uint64_t seed = seed_start + static_cast<uint64_t>(t);
-        if (!fixed_subset.empty() && t == 0) return fixed_subset;
-        std::mt19937_64 rng(seed);
-        std::vector<int> pool = data.pool_120;
-        std::shuffle(pool.begin(), pool.end(), rng);
-        pool.resize(kDim);
-        std::sort(pool.begin(), pool.end());
-        return pool;
-    };
-
-    // Async multi-thread ring buffer prefetching CPU QR+LLL+BKZ ahead of GPU sieving
-    // so faster GPUs (L4/A100) stay 100% saturated with zero CPU prep stalls.
-    auto launch_prep = [&](int t) {
-        return std::async(std::launch::async, [&, t]() {
-            PreparedLattice lat;
-            prepare_lattice_f128(data, make_subset(t), priors, lat, bkz_beta, bkz_tours);
-            return lat;
-        });
-    };
+    SieveFilterConfig fcfg;
+    fcfg.min_f       = min_f;
+    fcfg.max_f       = max_f;
+    fcfg.dec0_deg    = static_cast<float>(data.delta0_deg);
+    fcfg.cos_dec0    = static_cast<float>(std::max(0.05, std::cos(data.delta0_deg * 3.14159265358979323846 / 180.0)));
+    fcfg.max_sky_deg = max_sky_deg;
+    fcfg.polish      = polish;
+    for (int p = 1; p <= 4; ++p) {
+        double span = std::max(1e-12, s_max[p] - s_min[p]);
+        fcfg.polish_step[p - 1] = static_cast<float>(0.20 / span);
+    }
 
     auto wall_now = []() {
         struct timespec ts;
@@ -254,13 +294,11 @@ int main(int argc, char** argv) {
     };
     double run_t0 = wall_now();
 
-    std::deque<std::future<PreparedLattice>> prep_q;
-    int next_sched = 0;
-    int init_fill = std::min(trials, prefetch);
-    for (int i = 0; i < init_fill; ++i) prep_q.push_back(launch_prep(next_sched++));
-
+    float global_best_H = 0.0f;
     int trials_run = 0;
+    double sum_prep_ms  = 0.0;
     double sum_sieve_ms = 0.0;
+    double sum_htest_ms = 0.0;
     bool locked_on = false;
     uint64_t best_seed = seed_start;
     double best_p[5] = {0, 0, 0, 0, 0};
@@ -269,46 +307,20 @@ int main(int argc, char** argv) {
     std::vector<int> best_subset;
     HTestDetail best_detail{};
 
-    for (int t = 0; t < trials; ++t) {
-        uint64_t seed = seed_start + static_cast<uint64_t>(t);
-        PreparedLattice lat = prep_q.front().get();
-        prep_q.pop_front();
-        if (next_sched < trials) prep_q.push_back(launch_prep(next_sched++));
-
-        if (lat.u_overflow) {
-            std::printf("[trial %3d | seed=%llu] SKIP: U int64 overflow\n", t + 1, (unsigned long long)seed);
-            continue;
-        }
-
-        float h_norm_use = h_norm;
-        if (heldout) {
-            std::vector<float> w_ho = h_w_f;
-            double sw2_ho = sum_w2;
-            for (int idx : lat.subset_idx) {
-                double wi = data.h_weights[idx];
-                sw2_ho -= wi * wi;
-                w_ho[idx] = 0.0f;
-            }
-            h_norm_use = static_cast<float>(2.0 / std::max(1e-6, sw2_ho));
-            cudaMemcpy(ws.d_w_hstat, w_ho.data(), w_ho.size() * sizeof(float), cudaMemcpyHostToDevice);
-        }
-
-        SieveRunSummary res;
-        run_gpu_pump_sieve_and_htest(
-            ws, lat.R_f32, lat.U_i64, lat.UF_f72, lat.gh_radii,
-            data.n_hstat, h_norm_use, l_start, l_stop,
-            seed, min_f, verbose, res);
+    auto record_and_check_trial = [&](int t, uint64_t seed, double prep_ms_slot, const char* prep_tag,
+                                      const std::vector<int>& sub_vec, const SieveRunSummary& res) -> bool {
         ++trials_run;
+        sum_prep_ms  += prep_ms_slot;
         sum_sieve_ms += res.sieve_ms;
+        sum_htest_ms += res.htest_ms;
 
-        double tot_s = (res.sieve_ms + res.htest_ms + (t == 0 ? (lat.prep_qr_ms + lat.prep_lll_ms + lat.prep_bkz_ms) : 0.0)) * 1e-3;
+        double tot_s = (prep_ms_slot + res.sieve_ms + res.htest_ms) * 1e-3;
         std::printf(
-            "[trial %3d/%d | seed=%llu] prep=%.2fs (%s) | "
-            "GPU_sieve=%.2fs (%d rds) | GPU_H=%.1fms (%d phys) | eff_wall=%.2fs | "
+            "[trial %3d/%d | seed=%llu] prep=%.3fs (%s) | "
+            "GPU_sieve=%.3fs (%d rds) | GPU_H=%.1fms (%d phys) | eff_wall=%.3fs | "
             "norm=[%.3f..%.3f] | best H=%.2f (F0=%.9f Hz)\n",
             t + 1, trials, (unsigned long long)seed,
-            (lat.prep_qr_ms + lat.prep_lll_ms + lat.prep_bkz_ms) * 1e-3,
-            (t == 0 ? "cold" : "overlapped"),
+            prep_ms_slot * 1e-3, prep_tag,
             res.sieve_ms * 1e-3, res.total_rounds,
             res.htest_ms, res.n_phys_cands, tot_s,
             res.min_norm, res.max_norm, res.best_H, res.best_p[1]);
@@ -318,7 +330,7 @@ int main(int argc, char** argv) {
             global_best_H = res.best_H;
             best_seed = seed;
             best_norm = res.best_norm;
-            best_subset = lat.subset_idx;
+            best_subset = sub_vec;
             best_detail = res.best_detail;
             for (int k = 0; k < 5; ++k) {
                 best_p[k] = res.best_p[k];
@@ -339,14 +351,151 @@ int main(int argc, char** argv) {
             std::printf("  F1   = %.6e Hz/s\n", f1);
             std::printf("  RA   = %.10f hr   | DEC = %.10f deg\n", ra_hr, dec_d);
             std::printf("***************************************************************************\n");
-            break;
+            return true;
         }
-    }
+        return false;
+    };
 
-    // Drain any in-flight background prep futures cleanly before exit
-    while (!prep_q.empty()) {
-        prep_q.front().wait();
-        prep_q.pop_front();
+    if (use_gpu_prep) {
+        // =====================================================================
+        // 100% PURE-GPU END-TO-END ENGINE (ZERO CPU WORKER THREADS, FP64_OPS = 0)
+        // =====================================================================
+        cudaMemcpy(ws.d_pool_120, data.pool_120.data(), data.pool_120.size() * sizeof(int), cudaMemcpyHostToDevice);
+        int has_fixed = !fixed_subset.empty() ? 1 : 0;
+        if (has_fixed) {
+            cudaMemcpy(ws.d_fixed_subset, fixed_subset.data(), kDim * sizeof(int), cudaMemcpyHostToDevice);
+        }
+
+        f72 eta0 = f72_from_double(priors.sigma / priors.sigma_phi0);
+        f72 eta1 = f72_from_double(priors.sigma / priors.sigma_f);
+        f72 eta2 = f72_from_double(priors.sigma / priors.sigma_fdot);
+        f72 eta3 = f72_from_double(priors.sigma / priors.sigma_f_da);
+        f72 eta4 = f72_from_double(priors.sigma / priors.sigma_f_dd);
+
+        for (int b_start = 0; b_start < trials && !locked_on; b_start += eff_prep_batch) {
+            int cur_batch = std::min(eff_prep_batch, trials - b_start);
+
+            double t_p0 = wall_now();
+            gpu_prepare_lattice_batch_kernel<<<cur_batch, 128>>>(
+                ws.d_S_hstat, ws.d_pool_120, static_cast<int>(data.pool_120.size()), data.n_hstat,
+                has_fixed ? ws.d_fixed_subset : nullptr, has_fixed,
+                seed_start, b_start, cur_batch,
+                eta0, eta1, eta2, eta3, eta4,
+                bkz_beta, bkz_tours,
+                ws.d_gh_pref, ws.d_prep_scratch, ws.d_prep_slots);
+            cudaDeviceSynchronize();
+            double batch_prep_ms = (wall_now() - t_p0) * 1e3;
+            double per_slot_prep_ms = batch_prep_ms / std::max(1, cur_batch);
+
+            for (int b = 0; b < cur_batch; ++b) {
+                int t = b_start + b;
+                uint64_t seed = seed_start + static_cast<uint64_t>(t);
+                GpuPreparedSlot* d_slot = ws.d_prep_slots + b;
+
+                int h_ovf = 0;
+                float h_gh[kDim];
+                int h_sub[kDim];
+                cudaMemcpy(&h_ovf, &d_slot->u_overflow, sizeof(int), cudaMemcpyDeviceToHost);
+                if (h_ovf) {
+                    std::printf("[trial %3d | seed=%llu] SKIP: U int64 overflow\n", t + 1, (unsigned long long)seed);
+                    continue;
+                }
+                cudaMemcpy(h_gh, d_slot->gh_radii, sizeof(h_gh), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_sub, d_slot->subset_idx, sizeof(h_sub), cudaMemcpyDeviceToHost);
+                std::vector<int> sub_vec(h_sub, h_sub + kDim);
+
+                // Device-side held-out photon weight masking & df64 normalization (0 H2D copy!)
+                gpu_build_heldout_weights_kernel<<<1, 256>>>(
+                    ws.d_w_hstat_base, data.n_hstat, d_slot->subset_idx, heldout ? 1 : 0, ws.d_w_hstat, ws.d_h_norm);
+
+                // Device-direct sieve & H-test: R_f32, U_i64, UF_f72 NEVER leave VRAM!
+                SieveRunSummary res;
+                run_gpu_pump_sieve_device_core(
+                    ws, d_slot->R_f32, d_slot->U_i64, d_slot->UF_f72, h_gh,
+                    data.n_hstat, l_start, l_stop, seed, fcfg, verbose, res);
+
+                if (record_and_check_trial(t, seed, per_slot_prep_ms, "gpu-batch", sub_vec, res)) break;
+            }
+        }
+    } else {
+        // =====================================================================
+        // ASYNC MULTI-THREAD CPU __float128 PREP MODE (--prep cpu)
+        // =====================================================================
+        auto make_subset = [&](int t) {
+            uint64_t seed = seed_start + static_cast<uint64_t>(t);
+            if (!fixed_subset.empty() && t == 0) return fixed_subset;
+            // Use exact same splitmix64 Fisher-Yates subset selection as --prep gpu so seed N picks the EXACT same 80 photons!
+            int p_len = std::min(128, static_cast<int>(data.pool_120.size()));
+            std::vector<int> sub(data.pool_120.begin(), data.pool_120.begin() + p_len);
+            uint64_t rng = seed;
+            auto host_splitmix64 = [](uint64_t& x) {
+                uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                return z ^ (z >> 31);
+            };
+            for (int i = 0; i < kDim; ++i) {
+                uint64_t r = host_splitmix64(rng);
+                int j = i + static_cast<int>(r % static_cast<uint64_t>(p_len - i));
+                std::swap(sub[i], sub[j]);
+            }
+            sub.resize(kDim);
+            std::sort(sub.begin(), sub.end());
+            return sub;
+        };
+
+        auto launch_prep = [&](int t) {
+            return std::async(std::launch::async, [&, t]() {
+                PreparedLattice lat;
+                prepare_lattice_f128(data, make_subset(t), priors, lat, bkz_beta, bkz_tours);
+                return lat;
+            });
+        };
+
+        std::deque<std::future<PreparedLattice>> prep_q;
+        int next_sched = 0;
+        int init_fill = std::min(trials, prefetch);
+        for (int i = 0; i < init_fill; ++i) prep_q.push_back(launch_prep(next_sched++));
+
+        for (int t = 0; t < trials; ++t) {
+            uint64_t seed = seed_start + static_cast<uint64_t>(t);
+            double tw0 = wall_now();
+            PreparedLattice lat = prep_q.front().get();
+            double wait_ms = (wall_now() - tw0) * 1e3;
+            prep_q.pop_front();
+            if (next_sched < trials) prep_q.push_back(launch_prep(next_sched++));
+
+            if (lat.u_overflow) {
+                std::printf("[trial %3d | seed=%llu] SKIP: U int64 overflow\n", t + 1, (unsigned long long)seed);
+                continue;
+            }
+
+            float h_norm_use = h_norm;
+            if (heldout) {
+                std::vector<float> w_ho = h_w_f;
+                double sw2_ho = sum_w2;
+                for (int idx : lat.subset_idx) {
+                    double wi = data.h_weights[idx];
+                    sw2_ho -= wi * wi;
+                    w_ho[idx] = 0.0f;
+                }
+                h_norm_use = static_cast<float>(2.0 / std::max(1e-6, sw2_ho));
+                cudaMemcpy(ws.d_w_hstat, w_ho.data(), w_ho.size() * sizeof(float), cudaMemcpyHostToDevice);
+            }
+
+            SieveRunSummary res;
+            run_gpu_pump_sieve_and_htest(
+                ws, lat.R_f32, lat.U_i64, lat.UF_f72, lat.gh_radii,
+                data.n_hstat, h_norm_use, l_start, l_stop,
+                seed, fcfg, verbose, res);
+
+            if (record_and_check_trial(t, seed, wait_ms, (t == 0 ? "cpu-cold" : "cpu-async"), lat.subset_idx, res)) break;
+        }
+
+        while (!prep_q.empty()) {
+            prep_q.front().wait();
+            prep_q.pop_front();
+        }
     }
 
     double run_wall_s = wall_now() - run_t0;
@@ -359,7 +508,8 @@ int main(int argc, char** argv) {
             char buf[6144];
             std::snprintf(
                 buf, sizeof(buf),
-                "{\"input\":\"%s\",\"gpu\":\"%s\",\"trials_run\":%d,\"trials_max\":%d,"
+                "{\"input\":\"%s\",\"gpu\":\"%s\",\"prep_mode\":\"%s\",\"prep_batch\":%d,\"polish\":%s,"
+                "\"trials_run\":%d,\"trials_max\":%d,"
                 "\"h_thresh\":%.4f,\"hstat_n\":%d,\"pool_n\":%d,\"db_size\":%d,"
                 "\"mjd_min\":%.6f,\"mjd_max\":%.6f,"
                 "\"heldout\":%s,\"sigma_f\":%.1f,\"sigma_fdot\":%.3e,\"sigma_pos\":%.4f,"
@@ -370,8 +520,9 @@ int main(int argc, char** argv) {
                 "\"H_branches\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
                 "\"harmonics_re\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
                 "\"harmonics_im\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
-                "\"wall_s\":%.2f,\"avg_sieve_ms\":%.1f,\"best_subset\":[",
-                input_path.c_str(), prop.name, trials_run, trials,
+                "\"wall_s\":%.3f,\"avg_prep_ms\":%.2f,\"avg_sieve_ms\":%.2f,\"avg_htest_ms\":%.2f,\"best_subset\":[",
+                input_path.c_str(), prop.name, prep_mode.c_str(), eff_prep_batch, polish ? "true" : "false",
+                trials_run, trials,
                 h_thresh, data.n_hstat, static_cast<int>(data.pool_120.size()), db_size,
                 mjd_min, mjd_max,
                 heldout ? "true" : "false", sigma_f, sigma_fdot, sigma_pos,
@@ -387,7 +538,9 @@ int main(int argc, char** argv) {
                 best_detail.re[0], best_detail.re[1], best_detail.re[2], best_detail.re[3], best_detail.re[4],
                 best_detail.im[0], best_detail.im[1], best_detail.im[2], best_detail.im[3], best_detail.im[4],
                 run_wall_s,
-                sum_sieve_ms / std::max(1, trials_run));
+                sum_prep_ms / std::max(1, trials_run),
+                sum_sieve_ms / std::max(1, trials_run),
+                sum_htest_ms / std::max(1, trials_run));
             jf << buf;
             for (size_t bi = 0; bi < best_subset.size(); ++bi) {
                 if (bi > 0) jf << ",";

@@ -14,7 +14,7 @@ build:
 build/lattice_prep.o: src/lattice_prep.cpp src/lattice_prep.hpp | build
 	$(CXX) $(CXXFLAGS) -c src/lattice_prep.cpp -o $@
 
-build/fermi_lattice.o: src/fermi_lattice.cu src/df64.cuh src/gpu_sieve.cuh src/gpu_htest.cuh src/lattice_prep.hpp | build
+build/fermi_lattice.o: src/fermi_lattice.cu src/df64.cuh src/gpu_lattice_prep.cuh src/gpu_sieve.cuh src/gpu_htest.cuh src/lattice_prep.hpp | build
 	$(NVCC) $(NVCCFLAGS) -c src/fermi_lattice.cu -o $@
 
 fermi-lattice-gpu: build/lattice_prep.o build/fermi_lattice.o

@@ -1,16 +1,19 @@
 #pragma once
-// gpu_sieve.cuh — Pure-CUDA (FP64_OPS = 0) Dual-Tensor-Core BGJ1 + Center-Anchored 3-Sieve (hk3)
+// gpu_sieve.cuh — Pure-CUDA (FP64_OPS = 0) Zero-Roundtrip Dual-Tensor-Core BGJ1 + Center-Anchored 3-Sieve
 // Pump-Up Lattice Siever for Fermi-LAT Blind Gamma-Ray Pulsar Discovery (arXiv:2611.26425).
 //
-// Silicon-native Turing (sm_75+) Tensor-Core optimizations:
-//   1. cublasGemmEx (FP16 x FP16 -> FP16 output, FP32 accum) cuts d_dots VRAM bandwidth 2x
-//   2. Vectorized half2 spherical-cap bucket gather kernel
-//   3. In-SMEM Turing WMMA (16x16x16 Tensor Cores, bank-conflict-free stride=88 half SMEM)
-//      evaluates ALL 128x128 pairwise inner products + fused 2-sieve & 3-sieve at 20x higher throughput!
-//   4. Incremental d_yunit normalization (updates only newly committed vectors, ~2%/round)
+// v2 Pure-GPU Architecture Upgrades:
+//   1. Zero intra-round CPU<->GPU synchronization stalls: device-side SieveDeviceCtrl manages quantiles,
+//      adaptive alpha, candidate staging caps, and commit counts directly in VRAM!
+//   2. Once-per-level (plus low-frequency periodic) d_htab rebuild instead of every round (18x fewer memsets),
+//      with exact FP32 n2 < target_n2 verified BEFORE atomicCAS into d_htab!
+//   3. Zero-column-sliced cublasGemmEx skips leading l & ~7 zero coordinates (cuts early/mid GEMM work up to 50%).
+//   4. Round-varied half2 spherical-cap bucket gather offset + 4-warp (128-thread) WMMA kernel (9 exact full waves).
+//   5. Device-direct intake from GpuPreparedSlot (--prep gpu) with zero host round-trip from prep through H-test!
 
 #include "df64.cuh"
 #include "gpu_htest.cuh"
+#include "gpu_lattice_prep.cuh"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -41,6 +44,32 @@ struct RawCand {
     float   n2;
 };
 
+struct DbQuantilePack {
+    float min_n2;
+    float max_n2;
+    int   sat_cnt;
+    int   hist[256];
+};
+
+// Device-resident round state eliminating 4 blocking D2H cudaMemcpys per round!
+struct SieveDeviceCtrl {
+    float min_n2;
+    float med_n2;
+    float p80_n2;
+    float p90_n2;
+    float max_n2;
+    int   sat_cnt;
+    float target_n2;
+    float worst_cut;
+    float alpha;
+    int   n_cands_clamped;
+    int   commit_cap;
+    int   n_commit;
+    int   stale_rounds;
+    int   level_done;
+    int   total_rounds;
+};
+
 __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -60,6 +89,23 @@ __device__ __forceinline__ uint64_t canonical_hash_x(const int16_t* x, int l) {
         h = splitmix64(h ^ (static_cast<uint64_t>(static_cast<uint32_t>(v + 32768)) + static_cast<uint64_t>(i) * 0x9e3779b1ULL));
     }
     return (h == 0ULL) ? 1ULL : h;
+}
+
+__global__ void gpu_trial_init_ctrl_kernel(SieveDeviceCtrl* __restrict__ d_ctrl) {
+    if (threadIdx.x == 0) {
+        *d_ctrl = SieveDeviceCtrl{};
+    }
+}
+
+__global__ void gpu_level_init_ctrl_kernel(SieveDeviceCtrl* __restrict__ d_ctrl, float alpha_init) {
+    if (threadIdx.x == 0) {
+        d_ctrl->alpha           = alpha_init;
+        d_ctrl->stale_rounds    = 0;
+        d_ctrl->level_done      = 0;
+        d_ctrl->n_cands_clamped = 0;
+        d_ctrl->commit_cap      = 0;
+        d_ctrl->n_commit        = 0;
+    }
 }
 
 // 1. GPU Initializer at [l_start .. 79] via randomized Babai Klein sampling (also writes d_yunit!)
@@ -216,17 +262,19 @@ __global__ void gpu_babai_lift_kernel(
     d_hash[tid]  = canonical_hash_x(lx, l_new);
 }
 
-// 3. Rebuild clean hash table from live d_hash[0..M_act-1]
+// 3. Rebuild clean hash table from live d_hash[0..M_act-1] (guarded by d_ctrl when called mid-level)
 __global__ void gpu_rebuild_htab_kernel(
     const uint64_t* __restrict__ d_hash, int M_act,
-    uint64_t* __restrict__ d_htab, uint32_t h_mask)
+    uint64_t* __restrict__ d_htab, uint32_t h_mask,
+    const SieveDeviceCtrl* __restrict__ d_ctrl = nullptr)
 {
+    if (d_ctrl != nullptr && d_ctrl->level_done) return;
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= M_act) return;
     uint64_t h = d_hash[tid];
     if (h == 0ULL) return;
     uint32_t pos = static_cast<uint32_t>(h) & h_mask;
-    for (int probe = 0; probe < 64; ++probe) {
+    for (int probe = 0; probe < 96; ++probe) {
         unsigned long long prev = atomicCAS(
             reinterpret_cast<unsigned long long*>(&d_htab[pos]), 0ULL, static_cast<unsigned long long>(h));
         if (prev == 0ULL || prev == static_cast<unsigned long long>(h)) return;
@@ -234,17 +282,23 @@ __global__ void gpu_rebuild_htab_kernel(
     }
 }
 
-// 4. Compact single-transfer DB stats struct (1 D2H copy instead of 4!)
-struct DbQuantilePack {
-    float min_n2;
-    float max_n2;
-    int   sat_cnt;
-    int   hist[256];
-};
-
-__global__ void gpu_db_minmax_kernel(const float* __restrict__ d_norm2, int M_act,
-                                     DbQuantilePack* __restrict__ d_pack)
+__global__ void gpu_clear_htab_guarded_kernel(
+    uint64_t* __restrict__ d_htab, uint32_t h_cap,
+    const SieveDeviceCtrl* __restrict__ d_ctrl)
 {
+    if (d_ctrl != nullptr && d_ctrl->level_done) return;
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = idx; i < h_cap; i += stride) d_htab[i] = 0ULL;
+}
+
+// 4. Device-side DB quantile & round-begin controller kernels
+__global__ void gpu_db_minmax_kernel(
+    const float* __restrict__ d_norm2, int M_act,
+    DbQuantilePack* __restrict__ d_pack,
+    const SieveDeviceCtrl* __restrict__ d_ctrl = nullptr)
+{
+    if (d_ctrl != nullptr && d_ctrl->level_done) return;
     __shared__ float smin[256], smax[256];
     int tid = threadIdx.x;
     float mn = 1e30f, mx = 0.0f;
@@ -274,8 +328,10 @@ __global__ void gpu_db_minmax_kernel(const float* __restrict__ d_norm2, int M_ac
 
 __global__ void gpu_db_hist_kernel(
     const float* __restrict__ d_norm2, int M_act, float sat_n2,
-    DbQuantilePack* __restrict__ d_pack)
+    DbQuantilePack* __restrict__ d_pack,
+    const SieveDeviceCtrl* __restrict__ d_ctrl = nullptr)
 {
+    if (d_ctrl != nullptr && d_ctrl->level_done) return;
     __shared__ int sh[256];
     __shared__ int s_sat;
     int tid = threadIdx.x;
@@ -298,20 +354,71 @@ __global__ void gpu_db_hist_kernel(
     if (tid == 0 && s_sat > 0) atomicAdd(&d_pack->sat_cnt, s_sat);
 }
 
+__global__ void gpu_round_begin_kernel(
+    const DbQuantilePack* __restrict__ d_pack,
+    SieveDeviceCtrl* __restrict__ d_ctrl,
+    int M_act, int rd, int sat_goal, int check_p90, float p90_goal,
+    int* __restrict__ d_n_cands)
+{
+    if (threadIdx.x != 0) return;
+    if (d_ctrl->level_done && rd >= 0) return;
+
+    float min_n2  = d_pack->min_n2;
+    float max_n2  = d_pack->max_n2;
+    int   sat_cnt = d_pack->sat_cnt;
+    float span    = fmaxf(1e-6f, max_n2 - min_n2);
+
+    int cum = 0;
+    float med_n2 = max_n2, p80_n2 = max_n2, p90_n2 = max_n2;
+    bool got_med = false, got_p80 = false, got_p90 = false;
+    for (int b = 0; b < 256; ++b) {
+        cum += d_pack->hist[b];
+        float edge = min_n2 + (static_cast<float>(b + 1) / 255.0f) * span;
+        if (!got_med && cum >= (M_act / 2))      { med_n2 = edge; got_med = true; }
+        if (!got_p80 && cum >= (M_act * 4 / 5))  { p80_n2 = edge; got_p80 = true; }
+        if (!got_p90 && cum >= (M_act * 9 / 10)) { p90_n2 = edge; got_p90 = true; }
+    }
+
+    d_ctrl->min_n2  = min_n2;
+    d_ctrl->med_n2  = med_n2;
+    d_ctrl->p80_n2  = p80_n2;
+    d_ctrl->p90_n2  = p90_n2;
+    d_ctrl->max_n2  = max_n2;
+    d_ctrl->sat_cnt = sat_cnt;
+
+    if (rd < 0) return; // stats-only query at end of sieve
+
+    if (rd >= 2 && sat_cnt >= sat_goal && (!check_p90 || p90_n2 <= p90_goal)) {
+        d_ctrl->level_done = 1;
+        return;
+    }
+    if (rd >= 6 && d_ctrl->stale_rounds >= 6) {
+        d_ctrl->level_done = 1;
+        return;
+    }
+
+    d_ctrl->target_n2 = (rd == 0) ? max_n2 : fminf(max_n2 * 0.995f, p80_n2);
+    *d_n_cands = 0;
+}
+
 // 5. Pick B_centers shorter vectors directly from already-maintained d_yunit!
 __global__ void gpu_pick_centers_kernel(
     const __half* __restrict__ d_yunit,
     const float*  __restrict__ d_norm2,
-    int M_act, int B_centers, float med_n2, uint64_t seed,
+    int M_act, int B_centers,
+    const SieveDeviceCtrl* __restrict__ d_ctrl,
+    uint64_t seed,
     int32_t* __restrict__ d_center_ids,
     __half*  __restrict__ d_centers)
 {
+    if (d_ctrl->level_done) return;
     int c = blockIdx.x;
     if (c >= B_centers) return;
     int tid = threadIdx.x;
 
     __shared__ int s_pick;
     if (tid == 0) {
+        float med_n2 = d_ctrl->med_n2;
         uint64_t r = splitmix64(seed ^ (static_cast<uint64_t>(c) * 0x9e3779b97f4a7c15ULL + 7ULL));
         int chosen = static_cast<int>(r % static_cast<uint64_t>(M_act));
         for (int t = 0; t < 8; ++t) {
@@ -330,18 +437,21 @@ __global__ void gpu_pick_centers_kernel(
     if (tid < kSieveDim) dst[tid] = src[tid];
 }
 
-// 6. Vectorized half2 spherical-cap bucket gather from FP16 d_dots[B_centers * M_act] (2x less VRAM traffic!)
+// 6. Round-varied vectorized half2 spherical-cap bucket gather from FP16 d_dots[B_centers * M_act]
 __global__ void gpu_gather_buckets_f16_kernel(
-    const __half*  __restrict__ d_dots,       // [B_centers * M_act]
-    const int32_t* __restrict__ d_center_ids, // [B_centers]
-    int M_act, int B_centers, float alpha,
-    int32_t* __restrict__ d_buckets,          // [B_centers * kBucketCap]
-    int32_t* __restrict__ d_bcounts)          // [B_centers]
+    const __half*  __restrict__ d_dots,
+    const int32_t* __restrict__ d_center_ids,
+    int M_act, int B_centers, int rd,
+    const SieveDeviceCtrl* __restrict__ d_ctrl,
+    int32_t* __restrict__ d_buckets,
+    int32_t* __restrict__ d_bcounts)
 {
+    if (d_ctrl->level_done) return;
     int c = blockIdx.x;
     if (c >= B_centers) return;
     int tid = threadIdx.x;
     int cid = d_center_ids[c];
+    float alpha = d_ctrl->alpha;
 
     __shared__ int s_cnt;
     if (tid == 0) s_cnt = 0;
@@ -350,7 +460,7 @@ __global__ void gpu_gather_buckets_f16_kernel(
     const __half2* row2 = reinterpret_cast<const __half2*>(d_dots + static_cast<size_t>(c) * M_act);
     int32_t* out = d_buckets + static_cast<size_t>(c) * kBucketCap;
     int M2 = M_act >> 1;
-    int start2 = (c * 509 + 19) % M2;
+    int start2 = static_cast<int>((static_cast<uint32_t>(c) * 509u + static_cast<uint32_t>(rd) * 7919u + 19u) % static_cast<uint32_t>(M2));
 
     for (int step = tid; step < M2; step += blockDim.x) {
         if (s_cnt >= kBucketCap) break;
@@ -372,34 +482,35 @@ __global__ void gpu_gather_buckets_f16_kernel(
     if (tid == 0) d_bcounts[c] = min(s_cnt, kBucketCap);
 }
 
-// 7. TURING TENSOR-CORE (WMMA 16x16x16) IN-SMEM BUCKET 2-SIEVE + 3-SIEVE KERNEL!
-//    256 threads (8 warps) per block -> ~32 KB SMEM -> 2 blocks/SM (50% occupancy, 4x higher!).
-//    Computes ALL 36 upper-triangular 16x16 tiles of Y_bucket * Y_bucket^T via wmma::mma_sync,
-//    then screens both 2-reductions (u_a - u_b) and 3-reductions (u_a + u_b - c) at 20x higher speed!
+// 7. 4-WARP (128-THREAD) TURING TENSOR-CORE (WMMA 16x16x16) IN-SMEM BUCKET 2-SIEVE + 3-SIEVE KERNEL!
+//    4 warps divide all 36 upper-triangular 16x16 tiles into 9 exact full waves (zero idle warps!)
 __global__ void gpu_sieve_buckets_wmma_kernel(
-    const float*   __restrict__ d_y,          // [M_act * 80]
-    const float*   __restrict__ d_norm2,      // [M_act]
-    const int32_t* __restrict__ d_center_ids, // [B_centers]
-    const int32_t* __restrict__ d_buckets,    // [B_centers * kBucketCap]
-    const int32_t* __restrict__ d_bcounts,    // [B_centers]
-    int l, int B_centers, float target_n2,
+    const float*   __restrict__ d_y,
+    const float*   __restrict__ d_norm2,
+    const int32_t* __restrict__ d_center_ids,
+    const int32_t* __restrict__ d_buckets,
+    const int32_t* __restrict__ d_bcounts,
+    int l, int B_centers,
+    const SieveDeviceCtrl* __restrict__ d_ctrl,
     RawCand* __restrict__ d_cands,
     int*     __restrict__ d_n_cands,
     int max_cands)
 {
     using namespace nvcuda;
+    if (d_ctrl->level_done) return;
     int c = blockIdx.x;
     if (c >= B_centers) return;
     int K = d_bcounts[c];
     if (K < 2) return;
 
-    const int tid  = threadIdx.x; // 0..255
-    const int wid  = tid >> 5;    // 0..7 (8 warps)
+    const int tid  = threadIdx.x; // 0..127
+    const int wid  = tid >> 5;    // 0..3 (4 warps)
     const int lane = tid & 31;    // 0..31
     const int cid  = d_center_ids[c];
+    const float target_n2 = d_ctrl->target_n2;
 
-    __shared__ __half  s_yh[kBucketCap][kSmemStrideH]; // 128 * 88 * 2 = 22,528 B (zero bank conflict!)
-    __shared__ float   s_tile[8][256];                 // 8 * 16 * 16 * 4 = 8,192 B
+    __shared__ __half  s_yh[kBucketCap][kSmemStrideH]; // 22,528 B
+    __shared__ float   s_tile[4][256];                 // 4,096 B
     __shared__ float   s_c[kSieveDim];                 // 320 B
     __shared__ float   s_n2[kBucketCap];               // 512 B
     __shared__ float   s_dc[kBucketCap];               // 512 B
@@ -409,10 +520,9 @@ __global__ void gpu_sieve_buckets_wmma_kernel(
     if (tid < kSieveDim) s_c[tid] = (tid >= l) ? d_y[static_cast<size_t>(cid) * kSieveDim + tid] : 0.0f;
     float n2_c = d_norm2[cid];
 
-    const int32_t* bptr = d_buckets + static_cast<size_t>(c) * kBucketCap;
     if (tid < kBucketCap) {
         if (tid < K) {
-            int32_t pk = bptr[tid];
+            int32_t pk = d_buckets[static_cast<size_t>(c) * kBucketCap + tid];
             int32_t id = pk & 0x3fffffff;
             int8_t  sg = (pk & (1 << 30)) ? -1 : 1;
             s_id[tid] = id;
@@ -424,12 +534,11 @@ __global__ void gpu_sieve_buckets_wmma_kernel(
     }
     __syncthreads();
 
-    // Load aligned FP32 y[l..79] -> half s_yh[a][0..79] (zero padding for < l and a >= K)
-    // and compute exact FP32 dot product with center s_dc[a]!
     int K_pad = ((K + 15) / 16) * 16;
-    const float screen_n2 = target_n2 * 1.006f; // tiny 0.6% margin for FP16 screen -> exact FP32 stage verifies!
+    const float screen_n2 = target_n2 * 1.006f;
 
-    for (int a = tid; a < K_pad; a += blockDim.x) {
+    if (tid < K_pad) {
+        int a = tid;
         if (a < K) {
             int id = s_id[a];
             float sg = static_cast<float>(s_sg[a]);
@@ -453,13 +562,11 @@ __global__ void gpu_sieve_buckets_wmma_kernel(
     }
     __syncthreads();
 
-    // Upper-triangular 16x16 tiles: nt = K_pad / 16 (<= 8), total tiles = nt*(nt+1)/2 (<= 36)
     const int nt = K_pad >> 4;
     const int n_tiles = (nt * (nt + 1)) >> 1;
-    const int k_start = (l & ~15); // skip completely zero 16-wide k-slices!
+    const int k_start = (l & ~15);
 
-    for (int tile_idx = wid; tile_idx < n_tiles; tile_idx += 8) {
-        // Map tile_idx -> (ti, tj) with 0 <= ti <= tj < nt (small loop <= 8, 0 sqrtf!)
+    for (int tile_idx = wid; tile_idx < n_tiles; tile_idx += 4) {
         int ti = 0, rem = tile_idx;
         while (rem >= (nt - ti)) { rem -= (nt - ti); ++ti; }
         int tj = ti + rem;
@@ -479,7 +586,6 @@ __global__ void gpu_sieve_buckets_wmma_kernel(
         wmma::store_matrix_sync(&s_tile[wid][0], c_frag, 16, wmma::mem_row_major);
         __syncwarp();
 
-        // All 32 lanes screen the 256 dot products (8 per lane) for BOTH 2-sieve and 3-sieve!
         int a0 = ti * 16;
         int b0 = tj * 16;
         #pragma unroll
@@ -513,95 +619,168 @@ __global__ void gpu_sieve_buckets_wmma_kernel(
     }
 }
 
-// 8. Collect worst-slot indices
+// 8. Device-side mid-round controller + worst-slot collection (zero D2H sync!)
+__global__ void gpu_round_mid_kernel(
+    SieveDeviceCtrl* __restrict__ d_ctrl,
+    const int* __restrict__ d_n_cands,
+    int* __restrict__ d_n_worst,
+    int* __restrict__ d_n_stage,
+    int M_act)
+{
+    if (threadIdx.x != 0 || d_ctrl->level_done) return;
+    int nc = min(*d_n_cands, kMaxCands);
+    d_ctrl->n_cands_clamped = nc;
+    *d_n_worst = 0;
+    *d_n_stage = 0;
+
+    if (nc < 64) {
+        d_ctrl->alpha = fmaxf(0.18f, d_ctrl->alpha - 0.02f);
+        if (nc == 0) {
+            d_ctrl->commit_cap = 0;
+            d_ctrl->n_commit   = 0;
+            d_ctrl->stale_rounds += 1;
+            d_ctrl->total_rounds += 1;
+            if (d_ctrl->stale_rounds >= 5) d_ctrl->level_done = 1;
+            return;
+        }
+    }
+    d_ctrl->worst_cut = (nc > M_act / 10) ? d_ctrl->p80_n2 : d_ctrl->p90_n2;
+}
+
 __global__ void gpu_collect_worst_kernel(
-    const float* __restrict__ d_norm2, int M_act, float replace_thresh,
+    const float* __restrict__ d_norm2, int M_act,
+    const SieveDeviceCtrl* __restrict__ d_ctrl,
     int32_t* __restrict__ d_worst, int* __restrict__ d_n_worst, int max_worst)
 {
+    if (d_ctrl->level_done || d_ctrl->n_cands_clamped == 0) return;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M_act) return;
-    if (d_norm2[i] >= replace_thresh) {
+    if (d_norm2[i] >= d_ctrl->worst_cut) {
         int pos = atomicAdd(d_n_worst, 1);
         if (pos < max_worst) d_worst[pos] = i;
     }
 }
 
-// 9. Stage A: exact FP32 y_new + canonical hash dedup (READ-ONLY on d_x/d_y!)
+__global__ void gpu_set_commit_cap_kernel(
+    SieveDeviceCtrl* __restrict__ d_ctrl,
+    const int* __restrict__ d_n_worst,
+    int M_act)
+{
+    if (threadIdx.x != 0 || d_ctrl->level_done || d_ctrl->n_cands_clamped == 0) return;
+    int nw = min(*d_n_worst, M_act);
+    d_ctrl->commit_cap = min(kMaxStage, min(nw, M_act / 5));
+}
+
+// 9. Stage A: exact FP32 y_new + n2 < target_n2 verified BEFORE canonical hash dedup in d_htab!
 __global__ void gpu_stage_cands_kernel(
-    const RawCand* __restrict__ d_cands, int n_cands,
+    const RawCand* __restrict__ d_cands,
+    const SieveDeviceCtrl* __restrict__ d_ctrl,
     const int16_t* __restrict__ d_x,
     const float*   __restrict__ d_y,
-    int l, float target_n2,
+    int l,
     uint64_t* __restrict__ d_htab, uint32_t h_mask,
     int16_t*  __restrict__ d_stage_x,
     float*    __restrict__ d_stage_y,
     float*    __restrict__ d_stage_n2,
     uint64_t* __restrict__ d_stage_h,
-    int*      __restrict__ d_n_stage,
-    int max_stage)
+    int*      __restrict__ d_n_stage)
 {
-    int cid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (cid >= n_cands) return;
+    if (d_ctrl->level_done) return;
+    const int n_cands = d_ctrl->n_cands_clamped;
+    const int max_stage = d_ctrl->commit_cap;
+    if (n_cands <= 0 || max_stage <= 0) return;
 
-    RawCand rc = d_cands[cid];
-    const int16_t* xa = d_x + static_cast<size_t>(rc.ia) * kSieveDim;
-    const int16_t* xb = d_x + static_cast<size_t>(rc.ib) * kSieveDim;
-    const int16_t* xc = (rc.ic >= 0) ? (d_x + static_cast<size_t>(rc.ic) * kSieveDim) : nullptr;
+    const float target_n2 = d_ctrl->target_n2;
+    const int stride = gridDim.x * blockDim.x;
 
-    int16_t lx[kSieveDim];
-    for (int i = 0; i < l; ++i) lx[i] = 0;
-    for (int i = l; i < kSieveDim; ++i) {
-        int32_t v = static_cast<int32_t>(rc.sa) * xa[i] + static_cast<int32_t>(rc.sb) * xb[i];
-        if (xc) v += static_cast<int32_t>(rc.sc) * xc[i];
-        if (v > 32000 || v < -32000) return;
-        lx[i] = static_cast<int16_t>(v);
+    for (int cid = blockIdx.x * blockDim.x + threadIdx.x; cid < n_cands; cid += stride) {
+        if (*d_n_stage >= max_stage) break;
+
+        RawCand rc = d_cands[cid];
+        const int16_t* xa = d_x + static_cast<size_t>(rc.ia) * kSieveDim;
+        const int16_t* xb = d_x + static_cast<size_t>(rc.ib) * kSieveDim;
+        const int16_t* xc = (rc.ic >= 0) ? (d_x + static_cast<size_t>(rc.ic) * kSieveDim) : nullptr;
+
+        int16_t lx[kSieveDim];
+        bool ovf = false;
+        for (int i = 0; i < l; ++i) lx[i] = 0;
+        for (int i = l; i < kSieveDim; ++i) {
+            int32_t v = static_cast<int32_t>(rc.sa) * xa[i] + static_cast<int32_t>(rc.sb) * xb[i];
+            if (xc) v += static_cast<int32_t>(rc.sc) * xc[i];
+            if (v > 32000 || v < -32000) { ovf = true; break; }
+            lx[i] = static_cast<int16_t>(v);
+        }
+        if (ovf) continue;
+
+        const float* ya = d_y + static_cast<size_t>(rc.ia) * kSieveDim;
+        const float* yb = d_y + static_cast<size_t>(rc.ib) * kSieveDim;
+        const float* yc = (rc.ic >= 0) ? (d_y + static_cast<size_t>(rc.ic) * kSieveDim) : nullptr;
+        float fsa = static_cast<float>(rc.sa);
+        float fsb = static_cast<float>(rc.sb);
+        float fsc = static_cast<float>(rc.sc);
+
+        float n2 = 0.0f;
+        for (int i = l; i < kSieveDim; ++i) {
+            float v = fmaf(fsa, ya[i], fsb * yb[i]);
+            if (yc) v = fmaf(fsc, yc[i], v);
+            n2 = fmaf(v, v, n2);
+        }
+        // Check exact FP32 norm threshold BEFORE touching d_htab so rejected candidates never pollute d_htab!
+        if (n2 >= target_n2 || n2 <= 1e-4f) continue;
+
+        uint64_t h = canonical_hash_x(lx, l);
+        if (h == 0ULL) continue;
+
+        uint32_t pos = static_cast<uint32_t>(h) & h_mask;
+        bool inserted = false;
+        bool dup = false;
+        for (int probe = 0; probe < 96; ++probe) {
+            unsigned long long prev = atomicCAS(
+                reinterpret_cast<unsigned long long*>(&d_htab[pos]), 0ULL, static_cast<unsigned long long>(h));
+            if (prev == 0ULL) { inserted = true; break; }
+            if (prev == static_cast<unsigned long long>(h)) { dup = true; break; }
+            pos = (pos + 1u) & h_mask;
+        }
+        if (dup || !inserted) continue;
+
+        int sidx = atomicAdd(d_n_stage, 1);
+        if (sidx >= max_stage) break;
+
+        int16_t* sx = d_stage_x + static_cast<size_t>(sidx) * kSieveDim;
+        float*   sy = d_stage_y + static_cast<size_t>(sidx) * kSieveDim;
+        for (int i = 0; i < l; ++i) { sx[i] = 0; sy[i] = 0.0f; }
+        for (int i = l; i < kSieveDim; ++i) {
+            sx[i] = lx[i];
+            float v = fmaf(fsa, ya[i], fsb * yb[i]);
+            if (yc) v = fmaf(fsc, yc[i], v);
+            sy[i] = v;
+        }
+        d_stage_n2[sidx] = n2;
+        d_stage_h[sidx]  = h;
     }
-
-    uint64_t h = canonical_hash_x(lx, l);
-    if (h == 0ULL) return;
-
-    uint32_t pos = static_cast<uint32_t>(h) & h_mask;
-    bool inserted = false;
-    for (int probe = 0; probe < 64; ++probe) {
-        unsigned long long prev = atomicCAS(
-            reinterpret_cast<unsigned long long*>(&d_htab[pos]), 0ULL, static_cast<unsigned long long>(h));
-        if (prev == 0ULL) { inserted = true; break; }
-        if (prev == static_cast<unsigned long long>(h)) return;
-        pos = (pos + 1u) & h_mask;
-    }
-    if (!inserted) return;
-
-    const float* ya = d_y + static_cast<size_t>(rc.ia) * kSieveDim;
-    const float* yb = d_y + static_cast<size_t>(rc.ib) * kSieveDim;
-    const float* yc = (rc.ic >= 0) ? (d_y + static_cast<size_t>(rc.ic) * kSieveDim) : nullptr;
-    float fsa = static_cast<float>(rc.sa);
-    float fsb = static_cast<float>(rc.sb);
-    float fsc = static_cast<float>(rc.sc);
-
-    float ly[kSieveDim];
-    for (int i = 0; i < l; ++i) ly[i] = 0.0f;
-    float n2 = 0.0f;
-    for (int i = l; i < kSieveDim; ++i) {
-        float v = fmaf(fsa, ya[i], fsb * yb[i]);
-        if (yc) v = fmaf(fsc, yc[i], v);
-        ly[i] = v;
-        n2 = fmaf(v, v, n2);
-    }
-    if (n2 >= target_n2 || n2 <= 1e-4f) return;
-
-    int sidx = atomicAdd(d_n_stage, 1);
-    if (sidx >= max_stage) return;
-
-    int16_t* sx = d_stage_x + static_cast<size_t>(sidx) * kSieveDim;
-    float*   sy = d_stage_y + static_cast<size_t>(sidx) * kSieveDim;
-    for (int i = 0; i < kSieveDim; ++i) { sx[i] = lx[i]; sy[i] = ly[i]; }
-    d_stage_n2[sidx] = n2;
-    d_stage_h[sidx]  = h;
 }
 
-// 10. Stage B (RACE-FREE commit + INCREMENTAL d_yunit normalization — saves 340 ms/trial!)
+__global__ void gpu_round_end_kernel(
+    SieveDeviceCtrl* __restrict__ d_ctrl,
+    const int* __restrict__ d_n_stage,
+    int M_act)
+{
+    if (threadIdx.x != 0 || d_ctrl->level_done || d_ctrl->n_cands_clamped == 0) return;
+    int nc = min(*d_n_stage, d_ctrl->commit_cap);
+    d_ctrl->n_commit = nc;
+    if (nc > 0) {
+        d_ctrl->stale_rounds = (nc < max(16, M_act / 800)) ? (d_ctrl->stale_rounds + 1) : 0;
+    } else {
+        d_ctrl->alpha = fmaxf(0.18f, d_ctrl->alpha - 0.02f);
+        d_ctrl->stale_rounds += 1;
+    }
+    d_ctrl->total_rounds += 1;
+}
+
+// 10. Stage B (RACE-FREE commit + INCREMENTAL d_yunit normalization)
 __global__ void gpu_commit_stage_kernel(
-    int n_commit, int l,
+    const SieveDeviceCtrl* __restrict__ d_ctrl,
+    int l,
     const int32_t*  __restrict__ d_worst,
     const int16_t*  __restrict__ d_stage_x,
     const float*    __restrict__ d_stage_y,
@@ -613,8 +792,11 @@ __global__ void gpu_commit_stage_kernel(
     float*    __restrict__ d_norm2,
     uint64_t* __restrict__ d_hash)
 {
+    if (d_ctrl->level_done) return;
+    int n_commit = d_ctrl->n_commit;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_commit) return;
+
     int dst = d_worst[i];
     const int16_t* sx = d_stage_x + static_cast<size_t>(i) * kSieveDim;
     const float*   sy = d_stage_y + static_cast<size_t>(i) * kSieveDim;
@@ -635,6 +817,16 @@ __global__ void gpu_commit_stage_kernel(
     d_hash[dst]  = d_stage_h[i];
 }
 
+struct SieveFilterConfig {
+    float min_f       = 0.000176f;
+    float max_f       = 5000.0f;
+    float dec0_deg    = 0.0f;
+    float cos_dec0    = 1.0f;
+    float max_sky_deg = 2.5f;
+    bool  polish      = false;
+    float polish_step[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+};
+
 struct GpuSieveWorkspace {
     int M_max = 0;
     uint32_t h_cap = 0;
@@ -651,7 +843,7 @@ struct GpuSieveWorkspace {
 
     int32_t*  d_center_ids = nullptr;
     __half*   d_centers = nullptr;
-    __half*   d_dots = nullptr; // FP16 output -> 2x lower VRAM bandwidth!
+    __half*   d_dots = nullptr;
     int32_t*  d_buckets = nullptr;
     int32_t*  d_bcounts = nullptr;
     RawCand*  d_cands = nullptr;
@@ -665,25 +857,41 @@ struct GpuSieveWorkspace {
     uint64_t* d_stage_h = nullptr;
     int*      d_n_stage = nullptr;
 
-    DbQuantilePack* d_qpack = nullptr;
-    DbQuantilePack* h_qpack_pinned = nullptr;
+    DbQuantilePack*  d_qpack = nullptr;
+    SieveDeviceCtrl* d_ctrl = nullptr;
+    SieveDeviceCtrl* h_ctrl_pinned = nullptr;
 
     int64_t*     d_U = nullptr;
     f72*         d_UF = nullptr;
     f72*         d_S_hstat = nullptr;
+    float*       d_w_hstat_base = nullptr;
     float*       d_w_hstat = nullptr;
+    float*       d_h_norm = nullptr;
     CandidateP*  d_phys_cands = nullptr;
     int*         d_n_phys = nullptr;
     float*       d_H_out = nullptr;
+    CandidateP*  d_topk_cands = nullptr;
+    float*       d_topk_H = nullptr;
+    int*         d_n_topk = nullptr;
+    CandidateP*  d_win_cand = nullptr;
     HTestDetail* d_H_detail = nullptr;
     int          n_hstat_alloc = 0;
 
-    bool init(int max_db, int n_hstat) {
+    // Pure-GPU multi-SM basis prep buffers
+    int*             d_pool_120 = nullptr;
+    int*             d_fixed_subset = nullptr;
+    float*           d_gh_pref = nullptr;
+    GpuPrepScratch*  d_prep_scratch = nullptr;
+    GpuPreparedSlot* d_prep_slots = nullptr;
+    int              prep_batch_alloc = 0;
+
+    bool init(int max_db, int n_hstat, int prep_batch = 0) {
         M_max = max_db;
         h_cap = 1u;
-        while (h_cap < static_cast<uint32_t>(4 * M_max)) h_cap <<= 1;
+        while (h_cap < static_cast<uint32_t>(8 * M_max)) h_cap <<= 1;
         h_mask = h_cap - 1u;
         n_hstat_alloc = n_hstat;
+        prep_batch_alloc = prep_batch;
 
         if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) return false;
         cublasSetMathMode(cublas, CUBLAS_TENSOR_OP_MATH);
@@ -717,30 +925,53 @@ struct GpuSieveWorkspace {
         ok &= alloc(&d_n_stage, 1);
 
         ok &= alloc(&d_qpack, 1);
-        ok &= (cudaMallocHost(reinterpret_cast<void**>(&h_qpack_pinned), sizeof(DbQuantilePack)) == cudaSuccess);
+        ok &= alloc(&d_ctrl, 1);
+        ok &= (cudaMallocHost(reinterpret_cast<void**>(&h_ctrl_pinned), sizeof(SieveDeviceCtrl)) == cudaSuccess);
 
         ok &= alloc(&d_U, kSieveDim * kSieveDim);
         ok &= alloc(&d_UF, kSieveDim * 5);
         ok &= alloc(&d_S_hstat, static_cast<size_t>(5) * n_hstat);
+        ok &= alloc(&d_w_hstat_base, n_hstat);
         ok &= alloc(&d_w_hstat, n_hstat);
+        ok &= alloc(&d_h_norm, 1);
         ok &= alloc(&d_phys_cands, M_max);
         ok &= alloc(&d_n_phys, 1);
         ok &= alloc(&d_H_out, M_max);
+        ok &= alloc(&d_topk_cands, kPolishTopK);
+        ok &= alloc(&d_topk_H, kPolishTopK);
+        ok &= alloc(&d_n_topk, 1);
+        ok &= alloc(&d_win_cand, 1);
         ok &= alloc(&d_H_detail, 1);
+
+        if (prep_batch > 0) {
+            ok &= alloc(&d_pool_120, n_hstat);
+            ok &= alloc(&d_fixed_subset, kSieveDim);
+            ok &= alloc(&d_gh_pref, kSieveDim + 1);
+            ok &= alloc(&d_prep_scratch, prep_batch);
+            ok &= alloc(&d_prep_slots, prep_batch);
+            if (ok) {
+                float h_pref[kSieveDim + 1];
+                fill_gh_prefactors(h_pref);
+                cudaMemcpy(d_gh_pref, h_pref, sizeof(h_pref), cudaMemcpyHostToDevice);
+            }
+        }
         return ok;
     }
 
     void destroy() {
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
-        if (h_qpack_pinned) { cudaFreeHost(h_qpack_pinned); h_qpack_pinned = nullptr; }
+        if (h_ctrl_pinned) { cudaFreeHost(h_ctrl_pinned); h_ctrl_pinned = nullptr; }
         auto fre = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         fre(d_R); fre(d_x); fre(d_y); fre(d_yunit); fre(d_norm2); fre(d_hash); fre(d_htab);
         fre(d_center_ids); fre(d_centers); fre(d_dots); fre(d_buckets); fre(d_bcounts);
         fre(d_cands); fre(d_n_cands); fre(d_worst); fre(d_n_worst);
         fre(d_stage_x); fre(d_stage_y); fre(d_stage_n2); fre(d_stage_h); fre(d_n_stage);
-        fre(d_qpack);
-        fre(d_U); fre(d_UF); fre(d_S_hstat); fre(d_w_hstat);
-        fre(d_phys_cands); fre(d_n_phys); fre(d_H_out); fre(d_H_detail);
+        fre(d_qpack); fre(d_ctrl);
+        fre(d_U); fre(d_UF); fre(d_S_hstat); fre(d_w_hstat_base); fre(d_w_hstat); fre(d_h_norm);
+        fre(d_phys_cands); fre(d_n_phys); fre(d_H_out);
+        fre(d_topk_cands); fre(d_topk_H); fre(d_n_topk); fre(d_win_cand); fre(d_H_detail);
+        fre(d_pool_120); fre(d_fixed_subset); fre(d_gh_pref);
+        fre(d_prep_scratch); fre(d_prep_slots);
     }
 };
 
@@ -752,6 +983,7 @@ struct SieveRunSummary {
     int    total_rounds = 0;
     float  min_norm = 0.0f;
     float  med_norm = 0.0f;
+    float  p90_norm = 0.0f;
     float  max_norm = 0.0f;
     float  best_H = 0.0f;
     double best_p[5] = {0};
@@ -761,15 +993,18 @@ struct SieveRunSummary {
     HTestDetail best_detail{};
 };
 
-inline bool run_gpu_pump_sieve_and_htest(
+// Unified Zero-Roundtrip GPU Pump-Up Sieve + H-Test + Optional Polish Core
+// Reads d_R_in, d_U_in, d_UF_in directly in VRAM!
+inline bool run_gpu_pump_sieve_device_core(
     GpuSieveWorkspace& ws,
-    const std::vector<float>& R_f32,
-    const std::vector<int64_t>& U_i64,
-    const std::vector<float>& UF_f72,
-    const std::vector<double>& gh_radii,
-    int n_hstat, float h_norm,
+    const float*   d_R_in,
+    const int64_t* d_U_in,
+    const f72*     d_UF_in,
+    const float*   h_gh_radii, // [80]
+    int n_hstat,
     int l_start, int l_stop,
-    uint64_t trial_seed, float min_f,
+    uint64_t trial_seed,
+    const SieveFilterConfig& fcfg,
     bool verbose,
     SieveRunSummary& out)
 {
@@ -780,14 +1015,6 @@ inline bool run_gpu_pump_sieve_and_htest(
     };
     double t_sieve0 = now_ms();
 
-    cudaMemcpy(ws.d_R, R_f32.data(), kSieveDim * kSieveDim * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(ws.d_U, U_i64.data(), kSieveDim * kSieveDim * sizeof(int64_t), cudaMemcpyHostToDevice);
-    std::vector<f72> h_UF(kSieveDim * 5);
-    for (int i = 0; i < kSieveDim * 5; ++i) {
-        h_UF[i] = {UF_f72[i * 3 + 0], UF_f72[i * 3 + 1], UF_f72[i * 3 + 2]};
-    }
-    cudaMemcpy(ws.d_UF, h_UF.data(), h_UF.size() * sizeof(f72), cudaMemcpyHostToDevice);
-
     auto target_db_for_dim = [&](int dim) -> int {
         double est = 3.2 * std::pow(4.0 / 3.0, 0.5 * dim);
         int m = static_cast<int>(est);
@@ -796,168 +1023,146 @@ inline bool run_gpu_pump_sieve_and_htest(
         return std::min(m, ws.M_max);
     };
 
+    gpu_trial_init_ctrl_kernel<<<1, 1>>>(ws.d_ctrl);
+
     int M_act = target_db_for_dim(kSieveDim - l_start);
     gpu_init_db_kernel<<<(M_act + 255) / 256, 256>>>(
-        ws.d_R, l_start, M_act, trial_seed, ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
-
-    int total_rounds = 0;
-    float h_min_n2 = 0.0f, h_max_n2 = 0.0f;
-
-    auto query_db_quantiles = [&](int l, float& min_n2, float& med_n2, float& p80_n2, float& p90_n2, float& max_n2, int& sat_cnt) {
-        float sat_n2 = static_cast<float>((4.0 / 3.0) * gh_radii[l] * gh_radii[l]);
-        gpu_db_minmax_kernel<<<1, 256>>>(ws.d_norm2, M_act, ws.d_qpack);
-        int blocks = std::min(256, (M_act + 255) / 256);
-        gpu_db_hist_kernel<<<blocks, 256>>>(ws.d_norm2, M_act, sat_n2, ws.d_qpack);
-        cudaMemcpy(ws.h_qpack_pinned, ws.d_qpack, sizeof(DbQuantilePack), cudaMemcpyDeviceToHost);
-
-        min_n2  = ws.h_qpack_pinned->min_n2;
-        max_n2  = ws.h_qpack_pinned->max_n2;
-        sat_cnt = ws.h_qpack_pinned->sat_cnt;
-        float span = std::max(1e-6f, max_n2 - min_n2);
-
-        int cum = 0;
-        med_n2 = max_n2; p80_n2 = max_n2; p90_n2 = max_n2;
-        bool got_med = false, got_p80 = false, got_p90 = false;
-        for (int b = 0; b < 256; ++b) {
-            cum += ws.h_qpack_pinned->hist[b];
-            float edge = min_n2 + (static_cast<float>(b + 1) / 255.0f) * span;
-            if (!got_med && cum >= (M_act / 2))      { med_n2 = edge; got_med = true; }
-            if (!got_p80 && cum >= (M_act * 4 / 5))  { p80_n2 = edge; got_p80 = true; }
-            if (!got_p90 && cum >= (M_act * 9 / 10)) { p90_n2 = edge; got_p90 = true; }
-        }
-    };
+        d_R_in, l_start, M_act, trial_seed, ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
 
     for (int l = l_start; l >= l_stop; --l) {
         int dim = kSieveDim - l;
         if (l < l_start) {
             int M_next = target_db_for_dim(dim);
             gpu_babai_lift_kernel<<<(M_next + 255) / 256, 256>>>(
-                ws.d_R, l, M_act, M_next, ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
+                d_R_in, l, M_act, M_next, ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
             M_act = M_next;
         }
+
+        // Rebuild clean d_htab ONCE at the start of level l (18x fewer memsets than per-round!)
+        cudaMemsetAsync(ws.d_htab, 0, ws.h_cap * sizeof(uint64_t));
+        gpu_rebuild_htab_kernel<<<(M_act + 255) / 256, 256>>>(ws.d_hash, M_act, ws.d_htab, ws.h_mask, nullptr);
 
         int sat_goal = std::min(static_cast<int>(0.80 * M_act),
                                 static_cast<int>(0.55 * std::pow(4.0 / 3.0, 0.5 * dim)));
         int max_rounds_l = (l == l_stop) ? 160 : ((l <= l_stop + 4) ? 60 : ((dim >= 62) ? 35 : 14));
         int B_centers = std::min(kMaxCenters, std::max(64, (M_act / 12) & ~15));
-        float alpha = std::max(0.25f, std::min(0.45f, 2.95f / std::sqrt(static_cast<float>(dim))));
+        float alpha_init = std::max(0.25f, std::min(0.45f, 2.95f / std::sqrt(static_cast<float>(dim))));
+        float gh_l = h_gh_radii[l];
+        float sat_n2 = (4.0f / 3.0f) * gh_l * gh_l;
+        int check_p90 = (l == l_stop) ? 1 : 0;
+        float p90_goal = 1.40f * gh_l * gh_l;
 
-        int stale_rounds = 0;
+        gpu_level_init_ctrl_kernel<<<1, 1>>>(ws.d_ctrl, alpha_init);
+
+        // Zero-slice leading zero coordinates 0 .. (l & ~7)-1 in Tensor-Core GEMM!
+        int k_off = (l & ~7);
+        int k_len = kSieveDim - k_off;
+        int hist_blocks = std::min(256, (M_act + 255) / 256);
+        int max_commit_l = std::min(kMaxStage, M_act / 5);
+        int commit_blocks = std::max(1, (max_commit_l + 255) / 256);
+
         for (int rd = 0; rd < max_rounds_l; ++rd) {
-            float med_n2 = 0.0f, p80_n2 = 0.0f, p90_n2 = 0.0f;
-            int sat_cnt = 0;
-            query_db_quantiles(l, h_min_n2, med_n2, p80_n2, p90_n2, h_max_n2, sat_cnt);
+            // Periodic async guarded hash compaction on deep levels (>24 rounds) to keep load factor < 25%
+            if (rd > 0 && (rd % 24 == 0)) {
+                gpu_clear_htab_guarded_kernel<<<256, 256>>>(ws.d_htab, ws.h_cap, ws.d_ctrl);
+                gpu_rebuild_htab_kernel<<<(M_act + 255) / 256, 256>>>(ws.d_hash, M_act, ws.d_htab, ws.h_mask, ws.d_ctrl);
+            }
 
-            if (rd >= 2 && sat_cnt >= sat_goal && (l > l_stop || p90_n2 <= static_cast<float>(1.40 * gh_radii[l] * gh_radii[l]))) break;
+            gpu_db_minmax_kernel<<<1, 256>>>(ws.d_norm2, M_act, ws.d_qpack, ws.d_ctrl);
+            gpu_db_hist_kernel<<<hist_blocks, 256>>>(ws.d_norm2, M_act, sat_n2, ws.d_qpack, ws.d_ctrl);
+            gpu_round_begin_kernel<<<1, 1>>>(
+                ws.d_qpack, ws.d_ctrl, M_act, rd, sat_goal, check_p90, p90_goal, ws.d_n_cands);
 
-            // Rebuild clean hash table
-            cudaMemset(ws.d_htab, 0, ws.h_cap * sizeof(uint64_t));
-            gpu_rebuild_htab_kernel<<<(M_act + 255) / 256, 256>>>(ws.d_hash, M_act, ws.d_htab, ws.h_mask);
+            // Check level_done at rd == 2 (earliest saturation exit) and every 4 rounds thereafter!
+            // Zero D2H syncs inside the round itself!
+            if (rd == 2 || (rd > 2 && ((rd - 2) & 3) == 0)) {
+                int h_done = 0;
+                cudaMemcpy(&h_done, &ws.d_ctrl->level_done, sizeof(int), cudaMemcpyDeviceToHost);
+                if (h_done) break;
+            }
 
-            // Pick B_centers from incrementally-maintained d_yunit (0 full-DB normalization!)
             uint64_t rseed = trial_seed ^ (static_cast<uint64_t>(l) << 20) ^ (static_cast<uint64_t>(rd) << 8) ^ 0x1337ULL;
-            gpu_pick_centers_kernel<<<B_centers, 128>>>(ws.d_yunit, ws.d_norm2, M_act, B_centers, med_n2, rseed,
-                                                        ws.d_center_ids, ws.d_centers);
+            gpu_pick_centers_kernel<<<B_centers, 128>>>(
+                ws.d_yunit, ws.d_norm2, M_act, B_centers, ws.d_ctrl, rseed, ws.d_center_ids, ws.d_centers);
 
-            // Tensor-Core GEMM with FP16 output (2x lower VRAM write/read traffic!)
             const float one = 1.0f, zero = 0.0f;
             cublasGemmEx(ws.cublas,
                          CUBLAS_OP_T, CUBLAS_OP_N,
-                         M_act, B_centers, kSieveDim,
+                         M_act, B_centers, k_len,
                          &one,
-                         ws.d_yunit,   CUDA_R_16F, kSieveDim,
-                         ws.d_centers, CUDA_R_16F, kSieveDim,
+                         ws.d_yunit + k_off,   CUDA_R_16F, kSieveDim,
+                         ws.d_centers + k_off, CUDA_R_16F, kSieveDim,
                          &zero,
-                         ws.d_dots,    CUDA_R_16F, M_act,
+                         ws.d_dots,            CUDA_R_16F, M_act,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
-            // Vectorized half2 bucket gather
             gpu_gather_buckets_f16_kernel<<<B_centers, 256>>>(
-                ws.d_dots, ws.d_center_ids, M_act, B_centers, alpha, ws.d_buckets, ws.d_bcounts);
+                ws.d_dots, ws.d_center_ids, M_act, B_centers, rd, ws.d_ctrl, ws.d_buckets, ws.d_bcounts);
 
-            // In-SMEM Turing WMMA Tensor-Core 2-sieve + 3-sieve!
-            float target_n2 = (rd == 0) ? h_max_n2 : std::min(h_max_n2 * 0.995f, p80_n2);
-            cudaMemset(ws.d_n_cands, 0, sizeof(int));
-            gpu_sieve_buckets_wmma_kernel<<<B_centers, 256>>>(
+            gpu_sieve_buckets_wmma_kernel<<<B_centers, 128>>>(
                 ws.d_y, ws.d_norm2, ws.d_center_ids, ws.d_buckets, ws.d_bcounts,
-                l, B_centers, target_n2, ws.d_cands, ws.d_n_cands, kMaxCands);
+                l, B_centers, ws.d_ctrl, ws.d_cands, ws.d_n_cands, kMaxCands);
 
-            int h_ncands = 0;
-            cudaMemcpy(&h_ncands, ws.d_n_cands, sizeof(int), cudaMemcpyDeviceToHost);
-            h_ncands = std::min(h_ncands, kMaxCands);
-
-            if (h_ncands < 64) {
-                alpha = std::max(0.18f, alpha - 0.02f);
-                if (h_ncands == 0) {
-                    if (++stale_rounds >= 5) break;
-                    continue;
-                }
-            }
-
-            float worst_cut = (h_ncands > M_act / 10) ? p80_n2 : p90_n2;
-            cudaMemset(ws.d_n_worst, 0, sizeof(int));
+            gpu_round_mid_kernel<<<1, 1>>>(ws.d_ctrl, ws.d_n_cands, ws.d_n_worst, ws.d_n_stage, M_act);
             gpu_collect_worst_kernel<<<(M_act + 255) / 256, 256>>>(
-                ws.d_norm2, M_act, worst_cut, ws.d_worst, ws.d_n_worst, M_act);
-            int h_nworst = 0;
-            cudaMemcpy(&h_nworst, ws.d_n_worst, sizeof(int), cudaMemcpyDeviceToHost);
-            int commit_cap = std::min(kMaxStage, std::min(h_nworst, M_act / 5));
+                ws.d_norm2, M_act, ws.d_ctrl, ws.d_worst, ws.d_n_worst, M_act);
+            gpu_set_commit_cap_kernel<<<1, 1>>>(ws.d_ctrl, ws.d_n_worst, M_act);
 
-            cudaMemset(ws.d_n_stage, 0, sizeof(int));
-            gpu_stage_cands_kernel<<<(h_ncands + 255) / 256, 256>>>(
-                ws.d_cands, h_ncands, ws.d_x, ws.d_y, l, target_n2,
+            gpu_stage_cands_kernel<<<128, 256>>>(
+                ws.d_cands, ws.d_ctrl, ws.d_x, ws.d_y, l,
                 ws.d_htab, ws.h_mask,
-                ws.d_stage_x, ws.d_stage_y, ws.d_stage_n2, ws.d_stage_h, ws.d_n_stage, commit_cap);
+                ws.d_stage_x, ws.d_stage_y, ws.d_stage_n2, ws.d_stage_h, ws.d_n_stage);
 
-            int h_nstage = 0;
-            cudaMemcpy(&h_nstage, ws.d_n_stage, sizeof(int), cudaMemcpyDeviceToHost);
-            int n_commit = std::min(h_nstage, commit_cap);
-
-            if (n_commit > 0) {
-                gpu_commit_stage_kernel<<<(n_commit + 255) / 256, 256>>>(
-                    n_commit, l, ws.d_worst, ws.d_stage_x, ws.d_stage_y, ws.d_stage_n2, ws.d_stage_h,
-                    ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
-                stale_rounds = (n_commit < std::max(16, M_act / 800)) ? (stale_rounds + 1) : 0;
-            } else {
-                alpha = std::max(0.18f, alpha - 0.02f);
-                ++stale_rounds;
-            }
-            ++total_rounds;
-            if (stale_rounds >= 6 && rd >= 6) break;
+            gpu_round_end_kernel<<<1, 1>>>(ws.d_ctrl, ws.d_n_stage, M_act);
+            gpu_commit_stage_kernel<<<commit_blocks, 256>>>(
+                ws.d_ctrl, l, ws.d_worst, ws.d_stage_x, ws.d_stage_y, ws.d_stage_n2, ws.d_stage_h,
+                ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
         }
 
         if (verbose && (l == l_start || l % 10 == 0 || l == l_stop)) {
-            float med_n2 = 0, p80_n2 = 0, p90_n2 = 0; int sat_cnt = 0;
-            query_db_quantiles(l, h_min_n2, med_n2, p80_n2, p90_n2, h_max_n2, sat_cnt);
+            gpu_db_minmax_kernel<<<1, 256>>>(ws.d_norm2, M_act, ws.d_qpack, nullptr);
+            gpu_db_hist_kernel<<<hist_blocks, 256>>>(ws.d_norm2, M_act, sat_n2, ws.d_qpack, nullptr);
+            gpu_round_begin_kernel<<<1, 1>>>(ws.d_qpack, ws.d_ctrl, M_act, -1, 0, 0, 0.0f, ws.d_n_cands);
+            cudaMemcpy(ws.h_ctrl_pinned, ws.d_ctrl, sizeof(SieveDeviceCtrl), cudaMemcpyDeviceToHost);
             std::printf("  [pump l=%2d dim=%2d] M=%6d | norm min=%.4f med=%.4f p90=%.4f max=%.4f (GH=%.4f, sat=%d/%d) | rds=%d\n",
-                        l, dim, M_act, std::sqrt(h_min_n2), std::sqrt(med_n2), std::sqrt(p90_n2), std::sqrt(h_max_n2),
-                        gh_radii[l], sat_cnt, sat_goal, total_rounds);
+                        l, dim, M_act,
+                        std::sqrt(ws.h_ctrl_pinned->min_n2), std::sqrt(ws.h_ctrl_pinned->med_n2),
+                        std::sqrt(ws.h_ctrl_pinned->p90_n2), std::sqrt(ws.h_ctrl_pinned->max_n2),
+                        gh_l, ws.h_ctrl_pinned->sat_cnt, sat_goal, ws.h_ctrl_pinned->total_rounds);
             std::fflush(stdout);
         }
     }
 
     if (l_stop == 1) {
         gpu_babai_lift_kernel<<<(M_act + 255) / 256, 256>>>(
-            ws.d_R, 0, M_act, M_act, ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
+            d_R_in, 0, M_act, M_act, ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
     }
 
-    cudaDeviceSynchronize();
-    double t_sieve1 = now_ms();
+    int hist_blocks_fin = std::min(256, (M_act + 255) / 256);
+    float sat_n2_0 = (4.0f / 3.0f) * h_gh_radii[0] * h_gh_radii[0];
+    gpu_db_minmax_kernel<<<1, 256>>>(ws.d_norm2, M_act, ws.d_qpack, nullptr);
+    gpu_db_hist_kernel<<<hist_blocks_fin, 256>>>(ws.d_norm2, M_act, sat_n2_0, ws.d_qpack, nullptr);
+    gpu_round_begin_kernel<<<1, 1>>>(ws.d_qpack, ws.d_ctrl, M_act, -1, 0, 0, 0.0f, ws.d_n_cands);
+    cudaMemcpy(ws.h_ctrl_pinned, ws.d_ctrl, sizeof(SieveDeviceCtrl), cudaMemcpyDeviceToHost);
 
-    float med_n2 = 0, p80_n2 = 0, p90_n2 = 0; int sat_cnt = 0;
-    query_db_quantiles(0, h_min_n2, med_n2, p80_n2, p90_n2, h_max_n2, sat_cnt);
+    double t_sieve1 = now_ms();
     out.sieve_ms      = t_sieve1 - t_sieve0;
     out.final_db_size = M_act;
-    out.total_rounds  = total_rounds;
-    out.min_norm      = std::sqrt(h_min_n2);
-    out.med_norm      = std::sqrt(med_n2);
-    out.max_norm      = std::sqrt(h_max_n2);
+    out.total_rounds  = ws.h_ctrl_pinned->total_rounds;
+    out.min_norm      = std::sqrt(ws.h_ctrl_pinned->min_n2);
+    out.med_norm      = std::sqrt(ws.h_ctrl_pinned->med_n2);
+    out.p90_norm      = std::sqrt(ws.h_ctrl_pinned->p90_n2);
+    out.max_norm      = std::sqrt(ws.h_ctrl_pinned->max_n2);
 
+    // Pure-GPU Physical Prefilter + 72-bit H-Test + Device Top-K + Optional 4D Polish + Detail Readout!
     double t_h0 = now_ms();
-    cudaMemset(ws.d_n_phys, 0, sizeof(int));
+    cudaMemsetAsync(ws.d_n_phys, 0, sizeof(int));
     int warps_per_block = 8;
     int nblocks_pf = (M_act + warps_per_block - 1) / warps_per_block;
     gpu_prefilter_mono_kernel<<<nblocks_pf, warps_per_block * 32>>>(
-        ws.d_x, ws.d_norm2, ws.d_U, ws.d_UF, M_act, min_f, h_max_n2 * 1.05f,
+        ws.d_x, ws.d_norm2, d_U_in, d_UF_in, M_act,
+        fcfg.min_f, fcfg.max_f, fcfg.dec0_deg, fcfg.cos_dec0, fcfg.max_sky_deg,
+        ws.h_ctrl_pinned->max_n2 * 1.05f,
         ws.d_phys_cands, ws.d_n_phys, ws.M_max);
 
     int h_nphys = 0;
@@ -969,26 +1174,70 @@ inline bool run_gpu_pump_sieve_and_htest(
     out.best_db_idx = -1;
     if (h_nphys > 0) {
         gpu_eval_htest_kernel<<<h_nphys, 128>>>(
-            ws.d_phys_cands, h_nphys, ws.d_S_hstat, ws.d_w_hstat, n_hstat, h_norm, ws.d_H_out);
-        std::vector<float> h_H(h_nphys);
-        cudaMemcpy(h_H.data(), ws.d_H_out, h_nphys * sizeof(float), cudaMemcpyDeviceToHost);
-        int best_i = 0;
-        for (int i = 1; i < h_nphys; ++i) if (h_H[i] > h_H[best_i]) best_i = i;
+            ws.d_phys_cands, ws.d_n_phys, ws.M_max, ws.d_S_hstat, ws.d_w_hstat, n_hstat, ws.d_h_norm, ws.d_H_out);
+
+        int want_k = fcfg.polish ? kPolishTopK : 1;
+        gpu_select_topk_htest_kernel<<<1, 256>>>(
+            ws.d_phys_cands, ws.d_H_out, ws.d_n_phys, ws.M_max, want_k,
+            ws.d_topk_cands, ws.d_topk_H, ws.d_n_topk);
+
+        if (fcfg.polish) {
+            gpu_polish_top_cands_kernel<<<kPolishTopK, 128>>>(
+                ws.d_topk_cands, ws.d_topk_H, ws.d_n_topk,
+                ws.d_S_hstat, ws.d_w_hstat, n_hstat, ws.d_h_norm,
+                fcfg.polish_step[0], fcfg.polish_step[1], fcfg.polish_step[2], fcfg.polish_step[3],
+                fcfg.min_f, fcfg.max_f, fcfg.dec0_deg, fcfg.cos_dec0, fcfg.max_sky_deg);
+        }
+
+        gpu_eval_best_topk_detail_kernel<<<1, 128>>>(
+            ws.d_topk_cands, ws.d_topk_H, ws.d_n_topk,
+            ws.d_S_hstat, ws.d_w_hstat, n_hstat, ws.d_h_norm,
+            ws.d_win_cand, ws.d_H_detail);
+
         CandidateP best_c{};
-        cudaMemcpy(&best_c, ws.d_phys_cands + best_i, sizeof(CandidateP), cudaMemcpyDeviceToHost);
-        gpu_eval_htest_detail_kernel<<<1, 128>>>(
-            ws.d_phys_cands + best_i, ws.d_S_hstat, ws.d_w_hstat, n_hstat, h_norm, ws.d_H_detail);
+        cudaMemcpy(&best_c, ws.d_win_cand, sizeof(CandidateP), cudaMemcpyDeviceToHost);
         cudaMemcpy(&out.best_detail, ws.d_H_detail, sizeof(HTestDetail), cudaMemcpyDeviceToHost);
-        out.best_H      = h_H[best_i];
-        out.best_norm   = std::sqrt(best_c.norm2);
+
+        out.best_H      = out.best_detail.h_max;
+        out.best_norm   = std::sqrt(std::max(0.0f, best_c.norm2));
         out.best_db_idx = best_c.db_idx;
         for (int p = 0; p < 5; ++p) {
             out.best_p_f72[p] = best_c.p[p];
-            out.best_p[p] = f72_to_double(best_c.p[p]);
+            out.best_p[p]     = f72_to_double(best_c.p[p]);
         }
     }
     out.htest_ms = now_ms() - t_h0;
     return true;
+}
+
+// Host-prepared wrapper (--prep cpu mode)
+inline bool run_gpu_pump_sieve_and_htest(
+    GpuSieveWorkspace& ws,
+    const std::vector<float>& R_f32,
+    const std::vector<int64_t>& U_i64,
+    const std::vector<float>& UF_f72,
+    const std::vector<double>& gh_radii,
+    int n_hstat, float h_norm,
+    int l_start, int l_stop,
+    uint64_t trial_seed,
+    const SieveFilterConfig& fcfg,
+    bool verbose,
+    SieveRunSummary& out)
+{
+    cudaMemcpy(ws.d_R, R_f32.data(), kSieveDim * kSieveDim * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(ws.d_U, U_i64.data(), kSieveDim * kSieveDim * sizeof(int64_t), cudaMemcpyHostToDevice);
+    std::vector<f72> h_UF(kSieveDim * 5);
+    for (int i = 0; i < kSieveDim * 5; ++i) {
+        h_UF[i] = {UF_f72[i * 3 + 0], UF_f72[i * 3 + 1], UF_f72[i * 3 + 2]};
+    }
+    cudaMemcpy(ws.d_UF, h_UF.data(), h_UF.size() * sizeof(f72), cudaMemcpyHostToDevice);
+    cudaMemcpy(ws.d_h_norm, &h_norm, sizeof(float), cudaMemcpyHostToDevice);
+
+    float gh_f32[kSieveDim];
+    for (int i = 0; i < kSieveDim; ++i) gh_f32[i] = static_cast<float>(gh_radii[i]);
+
+    return run_gpu_pump_sieve_device_core(
+        ws, ws.d_R, ws.d_U, ws.d_UF, gh_f32, n_hstat, l_start, l_stop, trial_seed, fcfg, verbose, out);
 }
 
 } // namespace fermilattice
