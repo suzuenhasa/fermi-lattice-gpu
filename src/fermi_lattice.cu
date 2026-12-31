@@ -28,6 +28,7 @@ static void print_usage(const char* prog) {
     std::printf(
         "Usage: %s --input <bary.bin> [options]\n"
         "  --prep <gpu|cpu>     Basis prep engine: 'gpu' (100%% pure-CUDA f96 batched, default) or 'cpu' (__float128)\n"
+        "  --sieve <int8|fp16>  Tensor-Core sieve precision: 'int8' (IMMA 120/838 TOPS fused, default) or 'fp16' (WMMA)\n"
         "  --prep-batch <int>   Concurrent GPU SM blocks per basis-prep batch (default: GPU SM count)\n"
         "  --subset-file <txt>  Exact 80 photon indices (e.g. results/J0533_verify_subset.txt)\n"
         "  --seed <int>         Starting RNG seed (default: 3434)\n"
@@ -64,7 +65,8 @@ int main(int argc, char** argv) {
     std::string subset_file;
     std::string out_json;
     std::string eval_params_str;
-    std::string prep_mode = "gpu";
+    std::string prep_mode  = "gpu";
+    std::string sieve_mode = "int8";
     uint64_t seed_start = 3434;
     int trials     = 1;
     int pool_size  = 120;
@@ -98,6 +100,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--input")            input_path      = need("--input");
         else if (a == "--prep")        prep_mode       = need("--prep");
+        else if (a == "--sieve")       sieve_mode      = need("--sieve");
         else if (a == "--prep-batch")  prep_batch      = std::atoi(need("--prep-batch"));
         else if (a == "--subset-file") subset_file     = need("--subset-file");
         else if (a == "--out-json")    out_json        = need("--out-json");
@@ -128,7 +131,8 @@ int main(int argc, char** argv) {
         else if (a == "--verbose")     verbose         = true;
         else { print_usage(argv[0]); return 1; }
     }
-    if (input_path.empty() || (prep_mode != "gpu" && prep_mode != "cpu")) {
+    if (input_path.empty() || (prep_mode != "gpu" && prep_mode != "cpu") ||
+        (sieve_mode != "int8" && sieve_mode != "fp16")) {
         print_usage(argv[0]);
         return 1;
     }
@@ -145,9 +149,10 @@ int main(int argc, char** argv) {
     std::printf("  GPU: %s (%d SMs, %.0f MB VRAM, sm_%d%d) | FP64_OPS = 0\n",
                 prop.name, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0 * 1024.0),
                 prop.major, prop.minor);
-    std::printf("  Prep: %s%s | DB=%d | l=%d->%d | BKZ-%d | sf=%.1fHz sfd=%.1e pos=%.3fd%s%s\n",
+    std::printf("  Prep: %s%s | Sieve: %s-TC | DB=%d | l=%d->%d | BKZ-%d | sf=%.1fHz sfd=%.1e pos=%.3fd%s%s\n",
                 use_gpu_prep ? "PURE-GPU f96" : "CPU __float128",
                 use_gpu_prep ? (" (batch=" + std::to_string(eff_prep_batch) + ")").c_str() : "",
+                (sieve_mode == "int8" ? "INT8-IMMA" : "FP16-WMMA"),
                 db_size, l_start, l_stop, bkz_beta, sigma_f, sigma_fdot, sigma_pos,
                 heldout ? " | HELDOUT-H" : "",
                 polish ? " | 4D-POLISH" : "");
@@ -281,6 +286,7 @@ int main(int argc, char** argv) {
     fcfg.dec0_deg    = static_cast<float>(data.delta0_deg);
     fcfg.cos_dec0    = static_cast<float>(std::max(0.05, std::cos(data.delta0_deg * 3.14159265358979323846 / 180.0)));
     fcfg.max_sky_deg = max_sky_deg;
+    fcfg.sieve_int8  = (sieve_mode == "int8");
     fcfg.polish      = polish;
     for (int p = 1; p <= 4; ++p) {
         double span = std::max(1e-12, s_max[p] - s_min[p]);
@@ -508,7 +514,7 @@ int main(int argc, char** argv) {
             char buf[6144];
             std::snprintf(
                 buf, sizeof(buf),
-                "{\"input\":\"%s\",\"gpu\":\"%s\",\"prep_mode\":\"%s\",\"prep_batch\":%d,\"polish\":%s,"
+                "{\"input\":\"%s\",\"gpu\":\"%s\",\"prep_mode\":\"%s\",\"sieve_mode\":\"%s\",\"prep_batch\":%d,\"polish\":%s,"
                 "\"trials_run\":%d,\"trials_max\":%d,"
                 "\"h_thresh\":%.4f,\"hstat_n\":%d,\"pool_n\":%d,\"db_size\":%d,"
                 "\"mjd_min\":%.6f,\"mjd_max\":%.6f,"
@@ -521,7 +527,7 @@ int main(int argc, char** argv) {
                 "\"harmonics_re\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
                 "\"harmonics_im\":[%.6f,%.6f,%.6f,%.6f,%.6f],"
                 "\"wall_s\":%.3f,\"avg_prep_ms\":%.2f,\"avg_sieve_ms\":%.2f,\"avg_htest_ms\":%.2f,\"best_subset\":[",
-                input_path.c_str(), prop.name, prep_mode.c_str(), eff_prep_batch, polish ? "true" : "false",
+                input_path.c_str(), prop.name, prep_mode.c_str(), sieve_mode.c_str(), eff_prep_batch, polish ? "true" : "false",
                 trials_run, trials,
                 h_thresh, data.n_hstat, static_cast<int>(data.pool_120.size()), db_size,
                 mjd_min, mjd_max,

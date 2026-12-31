@@ -171,3 +171,14 @@ Benchmarked on local `NVIDIA GeForce RTX 2070` (`36 SMs`, `8 GB VRAM`, `sm_75`, 
   - Isotropic `cos(DEC0)` RA prior rescued a `618.42 Hz` MSP `4.5'` East at `DEC = -78.0°` (`0/6` locked under `--legacy-ra-prior`, `max H = 29.67` → **locked in 2 trials at `H = 1,949.94`**).
   - C++ `--mjd-min / --mjd-max` midpoint recentering (`58042.8 → 56800.029 MJD`) locked on trial 1 (`H = 457.2910`, `|ΔH| = 0.000020`).
   - Note on `--polish` during blind surveys: sub-grid 4D coordinate polish lifts raw null maxima on `J1814+3134` (`8` trials) from `H = 31.83` to `50.76`, so raw lattice scoring (`--no-polish`, default) is preserved for the `H >= 75` blind lock threshold while `--polish` is provided for post-candidate refinement.
+
+### 5.1 v2.1 Fused `INT8-IMMA` Tensor-Core Sieve (`120 TOPS` RTX 2070 / `838 TOPS` RTX 5090)
+
+Benchmarked head-to-head against `--sieve fp16` via [`scripts/benchmark_int8_vs_fp16.py`](scripts/benchmark_int8_vs_fp16.py) ([`results/int8_vs_fp16_benchmark.json`](results/int8_vs_fp16_benchmark.json); `FP64_OPS = 0`, `48` hardware `IMMA` SASS instructions, `compute-sanitizer --tool memcheck = 0 errors`):
+
+- **Zero-`d_dots` Fused Early-Exit `INT8` Bucketing (`gpu_fused_bucket_imma_kernel`):** Pins 16 centers/block in `INT8` Tensor-Core register fragments, streams `80 B/vector` `d_yunit_i8` directly into `16×16×16` `IMMA` (`signed char -> int32_t`), thresholds spherical caps in shared memory (`0 GB` `d_dots` DRAM traffic vs `174 GB/trial` in FP16), and early-exits each block once all 16 centers collect `128` neighbors (`328.2 ms → 178.7 ms` in `nvprof`).
+- **L2-Resident `5.2 MB` `int4` + `__dp4a` + `IMMA` Bucket Sieving (`gpu_sieve_buckets_imma_kernel`):** Eliminates `21 MB` `float d_y` reads during bucket screening (`172.8 ms → 83.3 ms`, `2.07×` faster than FP16 `WMMA`), while `gpu_stage_cands_kernel` verifies all survivors in exact FP32 + exact `int16`.
+- **Measured RTX 2070 Throughput & Blind Sensitivity Parity (`DB = 65,536`, `BKZ-24`):**
+  - **Sieve latency:** **`499.0 ms/trial`** across 36 blind trials (`375–437 ms` on `PSR J0534+5945`; `1.50×–1.71×` faster than v2 FP16 `750.4 ms` and **`2.31×–3.08×` faster than v1 `1,155 ms`**).
+  - **Sustained 36-trial end-to-end:** **`629.7 ms/trial`** in 100% pure-GPU mode (`0` CPU threads, `3.15 min` / 300-trial target vs `880.9 ms/trial` in v2 FP16 and `~1,200 ms` in v1) and **`563.0 ms/trial`** in 4-core CPU + `INT8` GPU hybrid mode (`2.81 min` / 300-trial target — **`160×–533×` faster than *PRL* CPU `G6K`**).
+  - **Accuracy & sensitivity:** Exact `H = 201.511230` (`203.542603` `--polish`, `|ΔH| = 10⁻⁶`) on `PSR J0534+5945`, `H = 127.209503` held-out / `231.40` all-1k (`252.96` `--polish`) on `PSR J1622-7204`, and **`4 / 7` vs `4 / 7` identical blind pulsar recoveries with `0` false positives** across the 8-case injection-recovery sweep.

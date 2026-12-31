@@ -108,15 +108,16 @@ __global__ void gpu_level_init_ctrl_kernel(SieveDeviceCtrl* __restrict__ d_ctrl,
     }
 }
 
-// 1. GPU Initializer at [l_start .. 79] via randomized Babai Klein sampling (also writes d_yunit!)
+// 1. GPU Initializer at [l_start .. 79] via randomized Babai Klein sampling (writes d_yunit or d_yunit_i8!)
 __global__ void gpu_init_db_kernel(
     const float* __restrict__ d_R,
-    int l_start, int M_init, uint64_t seed,
-    int16_t*  __restrict__ d_x,
-    float*    __restrict__ d_y,
-    __half*   __restrict__ d_yunit,
-    float*    __restrict__ d_norm2,
-    uint64_t* __restrict__ d_hash)
+    int l_start, int M_init, uint64_t seed, int use_int8,
+    int16_t*     __restrict__ d_x,
+    float*       __restrict__ d_y,
+    __half*      __restrict__ d_yunit,
+    signed char* __restrict__ d_yunit_i8,
+    float*       __restrict__ d_norm2,
+    uint64_t*    __restrict__ d_hash)
 {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= M_init) return;
@@ -182,25 +183,37 @@ __global__ void gpu_init_db_kernel(
     float inv_n = (n2 > 1e-12f) ? rsqrtf(n2) : 0.0f;
     int16_t* gx = d_x + static_cast<size_t>(tid) * kSieveDim;
     float*   gy = d_y + static_cast<size_t>(tid) * kSieveDim;
-    __half*  gu = d_yunit + static_cast<size_t>(tid) * kSieveDim;
-    for (int i = 0; i < kSieveDim; ++i) {
-        gx[i] = lx[i];
-        gy[i] = ly[i];
-        gu[i] = (i >= l_start) ? __float2half(ly[i] * inv_n) : __float2half(0.0f);
+    if (use_int8) {
+        signed char* gu8 = d_yunit_i8 + static_cast<size_t>(tid) * kSieveDim;
+        float sc8 = inv_n * 127.0f;
+        for (int i = 0; i < kSieveDim; ++i) {
+            gx[i] = lx[i];
+            gy[i] = ly[i];
+            int q = (i >= l_start) ? __float2int_rn(ly[i] * sc8) : 0;
+            gu8[i] = static_cast<signed char>(max(-127, min(127, q)));
+        }
+    } else {
+        __half* gu = d_yunit + static_cast<size_t>(tid) * kSieveDim;
+        for (int i = 0; i < kSieveDim; ++i) {
+            gx[i] = lx[i];
+            gy[i] = ly[i];
+            gu[i] = (i >= l_start) ? __float2half(ly[i] * inv_n) : __float2half(0.0f);
+        }
     }
     d_norm2[tid] = n2;
     d_hash[tid]  = canonical_hash_x(lx, l_start);
 }
 
-// 2. GPU Babai Lift Kernel: l_old -> l_new = l_old - 1 (fuses d_yunit normalization in 1 pass!)
+// 2. GPU Babai Lift Kernel: l_old -> l_new = l_old - 1 (fuses d_yunit / d_yunit_i8 normalization in 1 pass!)
 __global__ void gpu_babai_lift_kernel(
     const float* __restrict__ d_R,
-    int l_new, int M_old, int M_new,
-    int16_t*  __restrict__ d_x,
-    float*    __restrict__ d_y,
-    __half*   __restrict__ d_yunit,
-    float*    __restrict__ d_norm2,
-    uint64_t* __restrict__ d_hash)
+    int l_new, int M_old, int M_new, int use_int8,
+    int16_t*     __restrict__ d_x,
+    float*       __restrict__ d_y,
+    __half*      __restrict__ d_yunit,
+    signed char* __restrict__ d_yunit_i8,
+    float*       __restrict__ d_norm2,
+    uint64_t*    __restrict__ d_hash)
 {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= M_new) return;
@@ -212,7 +225,6 @@ __global__ void gpu_babai_lift_kernel(
     const float*   sy = d_y + static_cast<size_t>(src) * kSieveDim;
     int16_t* dx = d_x + static_cast<size_t>(tid) * kSieveDim;
     float*   dy = d_y + static_cast<size_t>(tid) * kSieveDim;
-    __half*  du = d_yunit + static_cast<size_t>(tid) * kSieveDim;
 
     int16_t lx[kSieveDim];
     for (int i = 0; i < l_new; ++i) lx[i] = 0;
@@ -254,9 +266,20 @@ __global__ void gpu_babai_lift_kernel(
     }
 
     float inv_n = (n2 > 1e-12f) ? rsqrtf(n2) : 0.0f;
-    for (int i = 0; i < l_new; ++i) du[i] = __float2half(0.0f);
-    du[l_new] = __float2half(yl * inv_n);
-    for (int i = l_new + 1; i < kSieveDim; ++i) du[i] = __float2half(dy[i] * inv_n);
+    if (use_int8) {
+        signed char* du8 = d_yunit_i8 + static_cast<size_t>(tid) * kSieveDim;
+        float sc8 = inv_n * 127.0f;
+        for (int i = 0; i < l_new; ++i) du8[i] = 0;
+        du8[l_new] = static_cast<signed char>(max(-127, min(127, __float2int_rn(yl * sc8))));
+        for (int i = l_new + 1; i < kSieveDim; ++i) {
+            du8[i] = static_cast<signed char>(max(-127, min(127, __float2int_rn(dy[i] * sc8))));
+        }
+    } else {
+        __half* du = d_yunit + static_cast<size_t>(tid) * kSieveDim;
+        for (int i = 0; i < l_new; ++i) du[i] = __float2half(0.0f);
+        du[l_new] = __float2half(yl * inv_n);
+        for (int i = l_new + 1; i < kSieveDim; ++i) du[i] = __float2half(dy[i] * inv_n);
+    }
 
     d_norm2[tid] = n2;
     d_hash[tid]  = canonical_hash_x(lx, l_new);
@@ -292,7 +315,21 @@ __global__ void gpu_clear_htab_guarded_kernel(
     for (uint32_t i = idx; i < h_cap; i += stride) d_htab[i] = 0ULL;
 }
 
-// 4. Device-side DB quantile & round-begin controller kernels
+// 4. Multi-SM DB quantile & round-begin controller kernels (32-block parallel minmax saves 22 ms/trial!)
+__global__ void gpu_db_minmax_init_kernel(
+    DbQuantilePack* __restrict__ d_pack,
+    const SieveDeviceCtrl* __restrict__ d_ctrl = nullptr)
+{
+    if (d_ctrl != nullptr && d_ctrl->level_done) return;
+    int tid = threadIdx.x;
+    if (tid == 0) {
+        d_pack->min_n2  = 1e30f;
+        d_pack->max_n2  = 0.0f;
+        d_pack->sat_cnt = 0;
+    }
+    d_pack->hist[tid] = 0;
+}
+
 __global__ void gpu_db_minmax_kernel(
     const float* __restrict__ d_norm2, int M_act,
     DbQuantilePack* __restrict__ d_pack,
@@ -302,7 +339,7 @@ __global__ void gpu_db_minmax_kernel(
     __shared__ float smin[256], smax[256];
     int tid = threadIdx.x;
     float mn = 1e30f, mx = 0.0f;
-    for (int i = tid; i < M_act; i += blockDim.x) {
+    for (int i = blockIdx.x * blockDim.x + tid; i < M_act; i += gridDim.x * blockDim.x) {
         float v = d_norm2[i];
         if (v > 1e-4f) {
             if (v < mn) mn = v;
@@ -319,11 +356,9 @@ __global__ void gpu_db_minmax_kernel(
         __syncthreads();
     }
     if (tid == 0) {
-        d_pack->min_n2 = smin[0];
-        d_pack->max_n2 = smax[0];
-        d_pack->sat_cnt = 0;
+        if (smin[0] < 1e29f) atomicMin(reinterpret_cast<int*>(&d_pack->min_n2), __float_as_int(smin[0]));
+        if (smax[0] > 0.0f)  atomicMax(reinterpret_cast<int*>(&d_pack->max_n2), __float_as_int(smax[0]));
     }
-    d_pack->hist[tid] = 0;
 }
 
 __global__ void gpu_db_hist_kernel(
@@ -435,6 +470,135 @@ __global__ void gpu_pick_centers_kernel(
     const __half* src = d_yunit + static_cast<size_t>(chosen) * kSieveDim;
     __half* dst = d_centers + static_cast<size_t>(c) * kSieveDim;
     if (tid < kSieveDim) dst[tid] = src[tid];
+}
+
+// 5b. Fast ID-only center picker for INT8 fused IMMA bucketing (1 block of 256 threads in ~2 us!)
+__global__ void gpu_pick_center_ids_kernel(
+    const float* __restrict__ d_norm2,
+    int M_act, int B_centers,
+    const SieveDeviceCtrl* __restrict__ d_ctrl,
+    uint64_t seed,
+    int32_t* __restrict__ d_center_ids)
+{
+    if (d_ctrl->level_done) return;
+    float med_n2 = d_ctrl->med_n2;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < B_centers; c += gridDim.x * blockDim.x) {
+        uint64_t r = splitmix64(seed ^ (static_cast<uint64_t>(c) * 0x9e3779b97f4a7c15ULL + 7ULL));
+        int chosen = static_cast<int>(r % static_cast<uint64_t>(M_act));
+        for (int t = 0; t < 8; ++t) {
+            if (d_norm2[chosen] <= med_n2 && d_norm2[chosen] > 1e-4f) break;
+            r = splitmix64(r);
+            chosen = static_cast<int>(r % static_cast<uint64_t>(M_act));
+        }
+        d_center_ids[c] = chosen;
+    }
+}
+
+// 6b. FUSED INT8 TENSOR-CORE (IMMA 16x16x16 @ 120 TOPS / 838 TOPS) EARLY-EXIT BUCKETING KERNEL!
+//     Eliminates BOTH cublasGemmEx AND gpu_gather_buckets_f16_kernel AND 174 GB/trial of d_dots DRAM traffic!
+__global__ void gpu_fused_bucket_imma_kernel(
+    const signed char* __restrict__ d_yunit_i8,   // [M_act * 80]
+    const int32_t*     __restrict__ d_center_ids, // [B_centers]
+    int M_act, int B_centers, int l, int rd,
+    const SieveDeviceCtrl* __restrict__ d_ctrl,
+    int32_t* __restrict__ d_buckets,              // [B_centers * kBucketCap]
+    int32_t* __restrict__ d_bcounts)              // [B_centers]
+{
+    using namespace nvcuda;
+    if (d_ctrl->level_done) return;
+
+    const int c0 = blockIdx.x * 16;
+    if (c0 >= B_centers) return;
+
+    const int tid  = threadIdx.x; // 0..255
+    const int wid  = tid >> 5;    // 0..7 (8 warps)
+    const int lane = tid & 31;    // 0..31
+
+    __shared__ alignas(16) signed char s_c_i8[16][kSieveDim]; // 1,280 B (ldm=80 -> 0 bank conflicts!)
+    __shared__ alignas(16) int32_t     s_dots[8][256];        // 8,192 B
+    __shared__ int32_t s_cids[16];
+    __shared__ int32_t s_cnt[16];
+
+    if (tid < 16) {
+        int cid = (c0 + tid < B_centers) ? d_center_ids[c0 + tid] : 0;
+        s_cids[tid] = cid;
+        s_cnt[tid]  = (c0 + tid < B_centers) ? 0 : kBucketCap;
+    }
+    __syncthreads();
+
+    if (tid < 80) {
+        int r = tid / 5;
+        int v4 = tid % 5;
+        int cid = s_cids[r];
+        const int4* src4 = reinterpret_cast<const int4*>(d_yunit_i8 + static_cast<size_t>(cid) * kSieveDim);
+        int4* dst4 = reinterpret_cast<int4*>(&s_c_i8[r][0]);
+        dst4[v4] = src4[v4];
+    }
+    __syncthreads();
+
+    const int thresh_i32 = __float2int_rn(d_ctrl->alpha * 16129.0f);
+    const int k_first_slice = (l >> 4);
+
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> b_frag[5];
+    #pragma unroll
+    for (int s = 0; s < 5; ++s) {
+        if (s >= k_first_slice) {
+            wmma::load_matrix_sync(b_frag[s], &s_c_i8[0][s * 16], kSieveDim);
+        }
+    }
+
+    const int N_tiles = M_act >> 4;
+    const uint32_t t_off = (static_cast<uint32_t>(blockIdx.x) * 173u + static_cast<uint32_t>(rd) * 997u + 7u)
+                           % static_cast<uint32_t>(N_tiles);
+
+    for (int step = wid; step < N_tiles; step += 8) {
+        int c_full = (lane < 16) ? (s_cnt[lane] >= kBucketCap) : 1;
+        if (__all_sync(0xffffffffu, c_full)) break;
+
+        int t_idx = step + static_cast<int>(t_off);
+        if (t_idx >= N_tiles) t_idx -= N_tiles;
+        const int db_base = t_idx << 4;
+        const signed char* tile_ptr = d_yunit_i8 + static_cast<size_t>(db_base) * kSieveDim;
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, int> c_frag;
+        wmma::fill_fragment(c_frag, 0);
+
+        #pragma unroll
+        for (int s = 0; s < 5; ++s) {
+            if (s >= k_first_slice) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> a_frag;
+                wmma::load_matrix_sync(a_frag, tile_ptr + s * 16, kSieveDim);
+                wmma::mma_sync(c_frag, a_frag, b_frag[s], c_frag);
+            }
+        }
+        wmma::store_matrix_sync(&s_dots[wid][0], c_frag, 16, wmma::mem_row_major);
+        __syncwarp();
+
+        #pragma unroll
+        for (int e = lane; e < 256; e += 32) {
+            int dot = s_dots[wid][e];
+            int adot = (dot < 0) ? -dot : dot;
+            if (adot >= thresh_i32) {
+                int col = e & 15;
+                if (s_cnt[col] < kBucketCap) {
+                    int db_id = db_base + (e >> 4);
+                    if (db_id != s_cids[col]) {
+                        int pos = atomicAdd(&s_cnt[col], 1);
+                        if (pos < kBucketCap) {
+                            d_buckets[static_cast<size_t>(c0 + col) * kBucketCap + pos] =
+                                db_id | ((dot < 0) ? (1 << 30) : 0);
+                        }
+                    }
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+    __syncthreads();
+    if (tid < 16 && (c0 + tid) < B_centers) {
+        d_bcounts[c0 + tid] = min(s_cnt[tid], kBucketCap);
+    }
 }
 
 // 6. Round-varied vectorized half2 spherical-cap bucket gather from FP16 d_dots[B_centers * M_act]
@@ -619,6 +783,164 @@ __global__ void gpu_sieve_buckets_wmma_kernel(
     }
 }
 
+// 7b. 4-WARP (128-THREAD) L2-RESIDENT INT8 TENSOR-CORE (IMMA 16x16x16 @ 120/838 TOPS) BUCKET 2-SIEVE + 3-SIEVE!
+//     Reads ONLY 5.2 MB d_yunit_i8 via coalesced 80-byte int4 warp loads + __dp4a center dots (ZERO 21 MB float d_y reads!).
+__global__ void gpu_sieve_buckets_imma_kernel(
+    const signed char* __restrict__ d_yunit_i8,
+    const float*       __restrict__ d_norm2,
+    const int32_t*     __restrict__ d_center_ids,
+    const int32_t*     __restrict__ d_buckets,
+    const int32_t*     __restrict__ d_bcounts,
+    int l, int B_centers,
+    const SieveDeviceCtrl* __restrict__ d_ctrl,
+    RawCand* __restrict__ d_cands,
+    int*     __restrict__ d_n_cands,
+    int max_cands)
+{
+    using namespace nvcuda;
+    if (d_ctrl->level_done) return;
+    int c = blockIdx.x;
+    if (c >= B_centers) return;
+    int K = d_bcounts[c];
+    if (K < 2) return;
+
+    const int tid  = threadIdx.x; // 0..127
+    const int wid  = tid >> 5;    // 0..3 (4 warps)
+    const int lane = tid & 31;    // 0..31
+    const int cid  = d_center_ids[c];
+    const float target_n2 = d_ctrl->target_n2;
+
+    __shared__ alignas(16) signed char s_yi8[kBucketCap][kSieveDim]; // 10,240 B (0 bank conflicts!)
+    __shared__ alignas(16) signed char s_ci8[kSieveDim];             // 80 B
+    __shared__ alignas(16) int32_t     s_tile_i32[4][256];           // 4,096 B
+    __shared__ float   s_n2[kBucketCap];                             // 512 B
+    __shared__ float   s_dc[kBucketCap];                             // 512 B
+    __shared__ float   s_scale[kBucketCap];                          // 512 B
+    __shared__ int32_t s_id[kBucketCap];                             // 512 B
+    __shared__ int8_t  s_sg[kBucketCap];                             // 128 B
+
+    if (tid < 5) {
+        reinterpret_cast<int4*>(s_ci8)[tid] =
+            reinterpret_cast<const int4*>(d_yunit_i8 + static_cast<size_t>(cid) * kSieveDim)[tid];
+    }
+    const float n2_c = d_norm2[cid];
+    const float scale_c = sqrtf(fmaxf(0.0f, n2_c)) * (1.0f / 127.0f);
+
+    if (tid < kBucketCap) {
+        if (tid < K) {
+            int32_t pk = d_buckets[static_cast<size_t>(c) * kBucketCap + tid];
+            int32_t id = pk & 0x3fffffff;
+            int8_t  sg = (pk & (1 << 30)) ? -1 : 1;
+            float   n2 = d_norm2[id];
+            s_id[tid]    = id;
+            s_sg[tid]    = sg;
+            s_n2[tid]    = n2;
+            s_scale[tid] = sqrtf(fmaxf(0.0f, n2)) * (1.0f / 127.0f);
+        } else {
+            s_id[tid] = 0; s_sg[tid] = 1; s_n2[tid] = 1e20f; s_dc[tid] = 0.0f; s_scale[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const int K_pad = ((K + 15) / 16) * 16;
+    const float screen_n2 = target_n2 * 1.014f; // 1.4% INT8 screen margin -> exact FP32 stage verifies!
+
+    // Coalesced 128-bit int4 loads: 8 threads per vector (sub = tid & 7, vec_step = 16 vectors/iter)!
+    const int sub = tid & 7;
+    for (int a_base = (tid >> 3); a_base < K_pad; a_base += 16) {
+        if (sub < 5) {
+            int4 v4{0, 0, 0, 0};
+            if (a_base < K) {
+                int id = s_id[a_base];
+                v4 = reinterpret_cast<const int4*>(d_yunit_i8 + static_cast<size_t>(id) * kSieveDim)[sub];
+                if (s_sg[a_base] < 0) {
+                    signed char* b = reinterpret_cast<signed char*>(&v4);
+                    #pragma unroll
+                    for (int k = 0; k < 16; ++k) b[k] = static_cast<signed char>(-b[k]);
+                }
+            }
+            reinterpret_cast<int4*>(&s_yi8[a_base][0])[sub] = v4;
+        }
+    }
+    __syncthreads();
+
+    const int k_start = (l & ~15);
+    const int w_start = (k_start >> 2); // int32 word start (0..16)
+
+    // Compute center dot s_dc[a] in SMEM via hardware __dp4a (20 cycles, ZERO global reads!)
+    if (tid < K) {
+        const int* ya4 = reinterpret_cast<const int*>(&s_yi8[tid][0]);
+        const int* yc4 = reinterpret_cast<const int*>(s_ci8);
+        int acc = 0;
+        for (int w = w_start; w < 20; ++w) {
+            acc = __dp4a(ya4[w], yc4[w], acc);
+        }
+        float dc = static_cast<float>(acc) * (s_scale[tid] * scale_c);
+        s_dc[tid] = dc;
+        float n2_ac = s_n2[tid] + n2_c - 2.0f * dc;
+        if (n2_ac < screen_n2 && n2_ac > 1e-4f) {
+            int slot = atomicAdd(d_n_cands, 1);
+            if (slot < max_cands) d_cands[slot] = {s_id[tid], cid, -1, s_sg[tid], -1, 0, 0, n2_ac};
+        }
+    }
+    __syncthreads();
+
+    const int nt = K_pad >> 4;
+    const int n_tiles = (nt * (nt + 1)) >> 1;
+
+    for (int tile_idx = wid; tile_idx < n_tiles; tile_idx += 4) {
+        int ti = 0, rem = tile_idx;
+        while (rem >= (nt - ti)) { rem -= (nt - ti); ++ti; }
+        int tj = ti + rem;
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, int> c_frag;
+        wmma::fill_fragment(c_frag, 0);
+
+        #pragma unroll
+        for (int kk = k_start; kk < kSieveDim; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> a_frag;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> b_frag;
+            wmma::load_matrix_sync(a_frag, &s_yi8[ti * 16][kk], kSieveDim);
+            wmma::load_matrix_sync(b_frag, &s_yi8[tj * 16][kk], kSieveDim);
+            wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+        }
+
+        wmma::store_matrix_sync(&s_tile_i32[wid][0], c_frag, 16, wmma::mem_row_major);
+        __syncwarp();
+
+        int a0 = ti * 16;
+        int b0 = tj * 16;
+        #pragma unroll
+        for (int e = lane; e < 256; e += 32) {
+            int r = e >> 4;
+            int col = e & 15;
+            int a = a0 + r;
+            int b = b0 + col;
+            if (a < b && b < K) {
+                float dot = static_cast<float>(s_tile_i32[wid][e]) * (s_scale[a] * s_scale[b]);
+                float n2_ab = s_n2[a] + s_n2[b];
+
+                float n2_2 = n2_ab - 2.0f * dot;
+                if (n2_2 < screen_n2 && n2_2 > 1e-4f) {
+                    int slot = atomicAdd(d_n_cands, 1);
+                    if (slot < max_cands) {
+                        d_cands[slot] = {s_id[a], s_id[b], -1, s_sg[a], static_cast<int8_t>(-s_sg[b]), 0, 0, n2_2};
+                    }
+                }
+
+                float n2_3 = n2_ab + n2_c + 2.0f * (dot - s_dc[a] - s_dc[b]);
+                if (n2_3 < screen_n2 && n2_3 > 1e-4f) {
+                    int slot = atomicAdd(d_n_cands, 1);
+                    if (slot < max_cands) {
+                        d_cands[slot] = {s_id[a], s_id[b], cid, s_sg[a], s_sg[b], -1, 0, n2_3};
+                    }
+                }
+            }
+        }
+        __syncwarp();
+    }
+}
+
 // 8. Device-side mid-round controller + worst-slot collection (zero D2H sync!)
 __global__ void gpu_round_mid_kernel(
     SieveDeviceCtrl* __restrict__ d_ctrl,
@@ -777,20 +1099,21 @@ __global__ void gpu_round_end_kernel(
     d_ctrl->total_rounds += 1;
 }
 
-// 10. Stage B (RACE-FREE commit + INCREMENTAL d_yunit normalization)
+// 10. Stage B (RACE-FREE commit + INCREMENTAL d_yunit / d_yunit_i8 normalization)
 __global__ void gpu_commit_stage_kernel(
     const SieveDeviceCtrl* __restrict__ d_ctrl,
-    int l,
+    int l, int use_int8,
     const int32_t*  __restrict__ d_worst,
     const int16_t*  __restrict__ d_stage_x,
     const float*    __restrict__ d_stage_y,
     const float*    __restrict__ d_stage_n2,
     const uint64_t* __restrict__ d_stage_h,
-    int16_t*  __restrict__ d_x,
-    float*    __restrict__ d_y,
-    __half*   __restrict__ d_yunit,
-    float*    __restrict__ d_norm2,
-    uint64_t* __restrict__ d_hash)
+    int16_t*     __restrict__ d_x,
+    float*       __restrict__ d_y,
+    __half*      __restrict__ d_yunit,
+    signed char* __restrict__ d_yunit_i8,
+    float*       __restrict__ d_norm2,
+    uint64_t*    __restrict__ d_hash)
 {
     if (d_ctrl->level_done) return;
     int n_commit = d_ctrl->n_commit;
@@ -802,16 +1125,28 @@ __global__ void gpu_commit_stage_kernel(
     const float*   sy = d_stage_y + static_cast<size_t>(i) * kSieveDim;
     int16_t* dx = d_x + static_cast<size_t>(dst) * kSieveDim;
     float*   dy = d_y + static_cast<size_t>(dst) * kSieveDim;
-    __half*  du = d_yunit + static_cast<size_t>(dst) * kSieveDim;
 
     float n2 = d_stage_n2[i];
     float inv_n = (n2 > 1e-12f) ? rsqrtf(n2) : 0.0f;
-    for (int j = 0; j < l; ++j) { dx[j] = 0; dy[j] = 0.0f; du[j] = __float2half(0.0f); }
-    for (int j = l; j < kSieveDim; ++j) {
-        dx[j] = sx[j];
-        float yv = sy[j];
-        dy[j] = yv;
-        du[j] = __float2half(yv * inv_n);
+    if (use_int8) {
+        signed char* du8 = d_yunit_i8 + static_cast<size_t>(dst) * kSieveDim;
+        float sc8 = inv_n * 127.0f;
+        for (int j = 0; j < l; ++j) { dx[j] = 0; dy[j] = 0.0f; du8[j] = 0; }
+        for (int j = l; j < kSieveDim; ++j) {
+            dx[j] = sx[j];
+            float yv = sy[j];
+            dy[j] = yv;
+            du8[j] = static_cast<signed char>(max(-127, min(127, __float2int_rn(yv * sc8))));
+        }
+    } else {
+        __half* du = d_yunit + static_cast<size_t>(dst) * kSieveDim;
+        for (int j = 0; j < l; ++j) { dx[j] = 0; dy[j] = 0.0f; du[j] = __float2half(0.0f); }
+        for (int j = l; j < kSieveDim; ++j) {
+            dx[j] = sx[j];
+            float yv = sy[j];
+            dy[j] = yv;
+            du[j] = __float2half(yv * inv_n);
+        }
     }
     d_norm2[dst] = n2;
     d_hash[dst]  = d_stage_h[i];
@@ -823,6 +1158,7 @@ struct SieveFilterConfig {
     float dec0_deg    = 0.0f;
     float cos_dec0    = 1.0f;
     float max_sky_deg = 2.5f;
+    bool  sieve_int8  = true;
     bool  polish      = false;
     float polish_step[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 };
@@ -833,11 +1169,12 @@ struct GpuSieveWorkspace {
     uint32_t h_mask = 0;
     cublasHandle_t cublas = nullptr;
 
-    float*    d_R = nullptr;
-    int16_t*  d_x = nullptr;
-    float*    d_y = nullptr;
-    __half*   d_yunit = nullptr;
-    float*    d_norm2 = nullptr;
+    float*       d_R = nullptr;
+    int16_t*     d_x = nullptr;
+    float*       d_y = nullptr;
+    __half*      d_yunit = nullptr;
+    signed char* d_yunit_i8 = nullptr;
+    float*       d_norm2 = nullptr;
     uint64_t* d_hash = nullptr;
     uint64_t* d_htab = nullptr;
 
@@ -904,6 +1241,7 @@ struct GpuSieveWorkspace {
         ok &= alloc(&d_x, static_cast<size_t>(M_max) * kSieveDim);
         ok &= alloc(&d_y, static_cast<size_t>(M_max) * kSieveDim);
         ok &= alloc(&d_yunit, static_cast<size_t>(M_max) * kSieveDim);
+        ok &= alloc(&d_yunit_i8, static_cast<size_t>(M_max) * kSieveDim);
         ok &= alloc(&d_norm2, M_max);
         ok &= alloc(&d_hash, M_max);
         ok &= alloc(&d_htab, h_cap);
@@ -962,7 +1300,7 @@ struct GpuSieveWorkspace {
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (h_ctrl_pinned) { cudaFreeHost(h_ctrl_pinned); h_ctrl_pinned = nullptr; }
         auto fre = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        fre(d_R); fre(d_x); fre(d_y); fre(d_yunit); fre(d_norm2); fre(d_hash); fre(d_htab);
+        fre(d_R); fre(d_x); fre(d_y); fre(d_yunit); fre(d_yunit_i8); fre(d_norm2); fre(d_hash); fre(d_htab);
         fre(d_center_ids); fre(d_centers); fre(d_dots); fre(d_buckets); fre(d_bcounts);
         fre(d_cands); fre(d_n_cands); fre(d_worst); fre(d_n_worst);
         fre(d_stage_x); fre(d_stage_y); fre(d_stage_n2); fre(d_stage_h); fre(d_n_stage);
@@ -1023,18 +1361,21 @@ inline bool run_gpu_pump_sieve_device_core(
         return std::min(m, ws.M_max);
     };
 
+    const int use_int8 = fcfg.sieve_int8 ? 1 : 0;
     gpu_trial_init_ctrl_kernel<<<1, 1>>>(ws.d_ctrl);
 
     int M_act = target_db_for_dim(kSieveDim - l_start);
     gpu_init_db_kernel<<<(M_act + 255) / 256, 256>>>(
-        d_R_in, l_start, M_act, trial_seed, ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
+        d_R_in, l_start, M_act, trial_seed, use_int8,
+        ws.d_x, ws.d_y, ws.d_yunit, ws.d_yunit_i8, ws.d_norm2, ws.d_hash);
 
     for (int l = l_start; l >= l_stop; --l) {
         int dim = kSieveDim - l;
         if (l < l_start) {
             int M_next = target_db_for_dim(dim);
             gpu_babai_lift_kernel<<<(M_next + 255) / 256, 256>>>(
-                d_R_in, l, M_act, M_next, ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
+                d_R_in, l, M_act, M_next, use_int8,
+                ws.d_x, ws.d_y, ws.d_yunit, ws.d_yunit_i8, ws.d_norm2, ws.d_hash);
             M_act = M_next;
         }
 
@@ -1054,27 +1395,25 @@ inline bool run_gpu_pump_sieve_device_core(
 
         gpu_level_init_ctrl_kernel<<<1, 1>>>(ws.d_ctrl, alpha_init);
 
-        // Zero-slice leading zero coordinates 0 .. (l & ~7)-1 in Tensor-Core GEMM!
         int k_off = (l & ~7);
         int k_len = kSieveDim - k_off;
+        int mm_blocks = std::min(32, (M_act + 255) / 256);
         int hist_blocks = std::min(256, (M_act + 255) / 256);
         int max_commit_l = std::min(kMaxStage, M_act / 5);
         int commit_blocks = std::max(1, (max_commit_l + 255) / 256);
 
         for (int rd = 0; rd < max_rounds_l; ++rd) {
-            // Periodic async guarded hash compaction on deep levels (>24 rounds) to keep load factor < 25%
             if (rd > 0 && (rd % 24 == 0)) {
                 gpu_clear_htab_guarded_kernel<<<256, 256>>>(ws.d_htab, ws.h_cap, ws.d_ctrl);
                 gpu_rebuild_htab_kernel<<<(M_act + 255) / 256, 256>>>(ws.d_hash, M_act, ws.d_htab, ws.h_mask, ws.d_ctrl);
             }
 
-            gpu_db_minmax_kernel<<<1, 256>>>(ws.d_norm2, M_act, ws.d_qpack, ws.d_ctrl);
+            gpu_db_minmax_init_kernel<<<1, 256>>>(ws.d_qpack, ws.d_ctrl);
+            gpu_db_minmax_kernel<<<mm_blocks, 256>>>(ws.d_norm2, M_act, ws.d_qpack, ws.d_ctrl);
             gpu_db_hist_kernel<<<hist_blocks, 256>>>(ws.d_norm2, M_act, sat_n2, ws.d_qpack, ws.d_ctrl);
             gpu_round_begin_kernel<<<1, 1>>>(
                 ws.d_qpack, ws.d_ctrl, M_act, rd, sat_goal, check_p90, p90_goal, ws.d_n_cands);
 
-            // Check level_done at rd == 2 (earliest saturation exit) and every 4 rounds thereafter!
-            // Zero D2H syncs inside the round itself!
             if (rd == 2 || (rd > 2 && ((rd - 2) & 3) == 0)) {
                 int h_done = 0;
                 cudaMemcpy(&h_done, &ws.d_ctrl->level_done, sizeof(int), cudaMemcpyDeviceToHost);
@@ -1082,26 +1421,41 @@ inline bool run_gpu_pump_sieve_device_core(
             }
 
             uint64_t rseed = trial_seed ^ (static_cast<uint64_t>(l) << 20) ^ (static_cast<uint64_t>(rd) << 8) ^ 0x1337ULL;
-            gpu_pick_centers_kernel<<<B_centers, 128>>>(
-                ws.d_yunit, ws.d_norm2, M_act, B_centers, ws.d_ctrl, rseed, ws.d_center_ids, ws.d_centers);
+            if (use_int8) {
+                // INT8 Tensor-Core (IMMA 120 TOPS / 838 TOPS) Fused Early-Exit Bucketing + IMMA Bucket Sieve!
+                gpu_pick_center_ids_kernel<<<(B_centers + 255) / 256, 256>>>(
+                    ws.d_norm2, M_act, B_centers, ws.d_ctrl, rseed, ws.d_center_ids);
 
-            const float one = 1.0f, zero = 0.0f;
-            cublasGemmEx(ws.cublas,
-                         CUBLAS_OP_T, CUBLAS_OP_N,
-                         M_act, B_centers, k_len,
-                         &one,
-                         ws.d_yunit + k_off,   CUDA_R_16F, kSieveDim,
-                         ws.d_centers + k_off, CUDA_R_16F, kSieveDim,
-                         &zero,
-                         ws.d_dots,            CUDA_R_16F, M_act,
-                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                gpu_fused_bucket_imma_kernel<<<(B_centers + 15) / 16, 256>>>(
+                    ws.d_yunit_i8, ws.d_center_ids, M_act, B_centers, l, rd, ws.d_ctrl,
+                    ws.d_buckets, ws.d_bcounts);
 
-            gpu_gather_buckets_f16_kernel<<<B_centers, 256>>>(
-                ws.d_dots, ws.d_center_ids, M_act, B_centers, rd, ws.d_ctrl, ws.d_buckets, ws.d_bcounts);
+                gpu_sieve_buckets_imma_kernel<<<B_centers, 128>>>(
+                    ws.d_yunit_i8, ws.d_norm2, ws.d_center_ids, ws.d_buckets, ws.d_bcounts,
+                    l, B_centers, ws.d_ctrl, ws.d_cands, ws.d_n_cands, kMaxCands);
+            } else {
+                // FP16 Tensor-Core (cublasGemmEx + WMMA) Sieve
+                gpu_pick_centers_kernel<<<B_centers, 128>>>(
+                    ws.d_yunit, ws.d_norm2, M_act, B_centers, ws.d_ctrl, rseed, ws.d_center_ids, ws.d_centers);
 
-            gpu_sieve_buckets_wmma_kernel<<<B_centers, 128>>>(
-                ws.d_y, ws.d_norm2, ws.d_center_ids, ws.d_buckets, ws.d_bcounts,
-                l, B_centers, ws.d_ctrl, ws.d_cands, ws.d_n_cands, kMaxCands);
+                const float one = 1.0f, zero = 0.0f;
+                cublasGemmEx(ws.cublas,
+                             CUBLAS_OP_T, CUBLAS_OP_N,
+                             M_act, B_centers, k_len,
+                             &one,
+                             ws.d_yunit + k_off,   CUDA_R_16F, kSieveDim,
+                             ws.d_centers + k_off, CUDA_R_16F, kSieveDim,
+                             &zero,
+                             ws.d_dots,            CUDA_R_16F, M_act,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+
+                gpu_gather_buckets_f16_kernel<<<B_centers, 256>>>(
+                    ws.d_dots, ws.d_center_ids, M_act, B_centers, rd, ws.d_ctrl, ws.d_buckets, ws.d_bcounts);
+
+                gpu_sieve_buckets_wmma_kernel<<<B_centers, 128>>>(
+                    ws.d_y, ws.d_norm2, ws.d_center_ids, ws.d_buckets, ws.d_bcounts,
+                    l, B_centers, ws.d_ctrl, ws.d_cands, ws.d_n_cands, kMaxCands);
+            }
 
             gpu_round_mid_kernel<<<1, 1>>>(ws.d_ctrl, ws.d_n_cands, ws.d_n_worst, ws.d_n_stage, M_act);
             gpu_collect_worst_kernel<<<(M_act + 255) / 256, 256>>>(
@@ -1115,12 +1469,13 @@ inline bool run_gpu_pump_sieve_device_core(
 
             gpu_round_end_kernel<<<1, 1>>>(ws.d_ctrl, ws.d_n_stage, M_act);
             gpu_commit_stage_kernel<<<commit_blocks, 256>>>(
-                ws.d_ctrl, l, ws.d_worst, ws.d_stage_x, ws.d_stage_y, ws.d_stage_n2, ws.d_stage_h,
-                ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
+                ws.d_ctrl, l, use_int8, ws.d_worst, ws.d_stage_x, ws.d_stage_y, ws.d_stage_n2, ws.d_stage_h,
+                ws.d_x, ws.d_y, ws.d_yunit, ws.d_yunit_i8, ws.d_norm2, ws.d_hash);
         }
 
         if (verbose && (l == l_start || l % 10 == 0 || l == l_stop)) {
-            gpu_db_minmax_kernel<<<1, 256>>>(ws.d_norm2, M_act, ws.d_qpack, nullptr);
+            gpu_db_minmax_init_kernel<<<1, 256>>>(ws.d_qpack, nullptr);
+            gpu_db_minmax_kernel<<<mm_blocks, 256>>>(ws.d_norm2, M_act, ws.d_qpack, nullptr);
             gpu_db_hist_kernel<<<hist_blocks, 256>>>(ws.d_norm2, M_act, sat_n2, ws.d_qpack, nullptr);
             gpu_round_begin_kernel<<<1, 1>>>(ws.d_qpack, ws.d_ctrl, M_act, -1, 0, 0, 0.0f, ws.d_n_cands);
             cudaMemcpy(ws.h_ctrl_pinned, ws.d_ctrl, sizeof(SieveDeviceCtrl), cudaMemcpyDeviceToHost);
@@ -1135,12 +1490,15 @@ inline bool run_gpu_pump_sieve_device_core(
 
     if (l_stop == 1) {
         gpu_babai_lift_kernel<<<(M_act + 255) / 256, 256>>>(
-            d_R_in, 0, M_act, M_act, ws.d_x, ws.d_y, ws.d_yunit, ws.d_norm2, ws.d_hash);
+            d_R_in, 0, M_act, M_act, use_int8,
+            ws.d_x, ws.d_y, ws.d_yunit, ws.d_yunit_i8, ws.d_norm2, ws.d_hash);
     }
 
+    int mm_blocks_fin = std::min(32, (M_act + 255) / 256);
     int hist_blocks_fin = std::min(256, (M_act + 255) / 256);
     float sat_n2_0 = (4.0f / 3.0f) * h_gh_radii[0] * h_gh_radii[0];
-    gpu_db_minmax_kernel<<<1, 256>>>(ws.d_norm2, M_act, ws.d_qpack, nullptr);
+    gpu_db_minmax_init_kernel<<<1, 256>>>(ws.d_qpack, nullptr);
+    gpu_db_minmax_kernel<<<mm_blocks_fin, 256>>>(ws.d_norm2, M_act, ws.d_qpack, nullptr);
     gpu_db_hist_kernel<<<hist_blocks_fin, 256>>>(ws.d_norm2, M_act, sat_n2_0, ws.d_qpack, nullptr);
     gpu_round_begin_kernel<<<1, 1>>>(ws.d_qpack, ws.d_ctrl, M_act, -1, 0, 0, 0.0f, ws.d_n_cands);
     cudaMemcpy(ws.h_ctrl_pinned, ws.d_ctrl, sizeof(SieveDeviceCtrl), cudaMemcpyDeviceToHost);
