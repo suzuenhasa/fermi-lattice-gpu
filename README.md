@@ -1,4 +1,5 @@
 ## Warning: work in progress, very earlyyyyy
+This project is an experiment based on the paper below. It is not official, or endorsed, and should be seen as nothing more than a test in whether or not a GPU could improve speeds. Thank you!
 
 # fermi-lattice-gpu
 
